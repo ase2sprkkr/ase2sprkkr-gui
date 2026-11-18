@@ -40,6 +40,7 @@ from ase2sprkkr_gui.gui.input_parameters.validation import (
     validate_setup,
 )
 from ase2sprkkr_gui.gui.misc.resources import icon_path
+from ase2sprkkr_gui.gui.presentation import structure_kind_label
 from ase2sprkkr_gui.gui.style import (
     SPACE_LG,
     SPACE_MD,
@@ -129,6 +130,16 @@ class GuidedInputParametersDialog(QDialog):
         title.setObjectName("guidedDialogTitle")
         title.setFont(heading_font(title.font(), "dialog"))
         root.addWidget(title)
+        kind_label = structure_kind_label(detect_structure_kind(self.atoms))
+        if kind_label is not None:
+            self.structure_type_label = QLabel(f"Structure type: {kind_label}", self)
+            self.structure_type_label.setObjectName("guidedStructureType")
+            self.structure_type_label.setStyleSheet(
+                secondary_text_stylesheet(self.palette())
+            )
+            root.addWidget(self.structure_type_label)
+        else:
+            self.structure_type_label = None
         intro = QLabel(self.spec.intro or (
             "Configure the most useful task parameters. Quick setup mirrors a small selection "
             "from the detailed categories; all remaining parameters are available in Expert settings."
@@ -407,6 +418,7 @@ def select_guided_input_parameters(
     *,
     atoms: Any = None,
     dataset_default_mode: str,
+    dataset_prefix: str | None = None,
 ) -> InputParameters | None:
     definition = guided_task_definition(task)
     if not InputParameters.is_task_name(definition.backend_task):
@@ -420,6 +432,12 @@ def select_guided_input_parameters(
             f"The {task.upper()} backend task could not be loaded: {exc}"
         ) from exc
     apply_default_dataset(parameters, dataset_default_mode, atoms)
+    # Prefix only the suggested default, before the dialog. User edits in
+    # the dialog must be respected verbatim.
+    if dataset_prefix:
+        value = parameters.CONTROL.DATASET()
+        if value and not str(value).startswith(dataset_prefix):
+            parameters.CONTROL.DATASET.set(f"{dataset_prefix}{value}")
     dialog = GuidedInputParametersDialog(
         task,
         parameters,
