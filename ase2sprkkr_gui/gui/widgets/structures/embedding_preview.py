@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import numpy as np
 from matplotlib.figure import Figure
-from PyQt6.QtCore import pyqtSignal
+from matplotlib.colors import to_rgba_array
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QHBoxLayout,
+    QLabel,
     QPushButton,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -25,7 +28,8 @@ class EmbeddingPreview(QWidget):
     pointSelected = pyqtSignal(int)
 
     def __init__(self, parent=None, *, selectable=False, controls_on_right=False,
-                 controls_header: QWidget | None = None, compact=False):
+                 controls_header: QWidget | None = None, compact=False,
+                 show_bulk_opacity=False):
         super().__init__(parent)
         self._press = None
         self._positions = np.empty((0, 3))
@@ -35,6 +39,7 @@ class EmbeddingPreview(QWidget):
         self._sizes = []
         self._outlines = []
         self._widths = []
+        self._bulk_mask = np.empty(0, dtype=bool)
         self._labels = ()
         self._angles = (25., -60.)
         self._zoom_factor = 1.
@@ -71,15 +76,31 @@ class EmbeddingPreview(QWidget):
         self.fit_button = QPushButton("Fit")
         self.fit_button.clicked.connect(self._fit)
         controls.addWidget(self.fit_button)
+        self.bulk_opacity_slider = None
+        self.bulk_opacity_label = None
+        if show_bulk_opacity:
+            self.bulk_opacity_label = QLabel("Bulk opacity: 100%")
+            controls.addWidget(self.bulk_opacity_label)
+            self.bulk_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+            self.bulk_opacity_slider.setRange(0, 100)
+            self.bulk_opacity_slider.setValue(100)
+            self.bulk_opacity_slider.setToolTip(
+                "Opacity of the surrounding host (bulk) atoms; cluster and highlighted sites stay opaque"
+            )
+            controls.addWidget(self.bulk_opacity_slider)
 
         # Keep the scope selector, projection selector, and Fit button aligned.
         # Each preview computes its own width from its longest control label.
         width_controls = [self.projection, self.fit_button]
         if controls_header is not None:
             width_controls.insert(0, controls_header)
+        if self.bulk_opacity_label is not None:
+            width_controls.append(self.bulk_opacity_label)
         control_width = max(control.sizeHint().width() for control in width_controls)
         for control in width_controls:
             control.setFixedWidth(control_width)
+        if self.bulk_opacity_slider is not None:
+            self.bulk_opacity_slider.setFixedWidth(control_width)
 
         self.site_numbers = None
         if selectable:
@@ -92,9 +113,12 @@ class EmbeddingPreview(QWidget):
         self.figure = Figure(figsize=(4.5, 3))
         self.figure.subplots_adjust(left=0, right=1, bottom=0, top=1)
         self.canvas = FigureCanvas(self.figure)
+        self.canvas.fullscreen_factory = self._fullscreen_copy
         self.canvas.setMinimumHeight(120)
         self.axes = self.figure.add_axes((0, 0, 1, 1))
         self.axes.set_axis_off()
+        if self.bulk_opacity_slider is not None:
+            self.bulk_opacity_slider.valueChanged.connect(self._set_bulk_opacity)
         self._change_projection()
         if not controls_on_right:
             layout.addLayout(controls)
@@ -106,6 +130,37 @@ class EmbeddingPreview(QWidget):
         self.canvas.mpl_connect("button_press_event", self._mouse_press)
         self.canvas.mpl_connect("motion_notify_event", self._mouse_move)
         self.canvas.mpl_connect("button_release_event", self._mouse_release)
+
+    def _fullscreen_copy(self):
+        """Give fullscreen its own live mouse handlers and independent camera.
+
+        Copying a Matplotlib Figure alone drops the EmbeddingPreview rotation,
+        drag-pan and wheel-zoom callbacks, which live on this widget.
+        """
+        preview = EmbeddingPreview(
+            selectable=self._selectable, controls_on_right=True,
+            show_bulk_opacity=self.bulk_opacity_slider is not None,
+        )
+        preview.set_points(
+            self._positions, self._colors, self._sizes,
+            cell_corners=self._corners, labels=self._labels,
+            label_index=self._label_index,
+            outlines=self._outlines, widths=self._widths,
+            bulk_mask=self._bulk_mask,
+        )
+        if self.bulk_opacity_slider is not None:
+            preview.bulk_opacity_slider.setValue(self.bulk_opacity_slider.value())
+        preview.projection.blockSignals(True)
+        preview.projection.setCurrentIndex(self.projection.currentIndex())
+        preview.projection.blockSignals(False)
+        preview._angles = self._angles
+        preview._zoom_factor = self._zoom_factor
+        preview._pan[:] = self._pan
+        if self.site_numbers is not None:
+            preview.site_numbers.setChecked(self.site_numbers.isChecked())
+        preview._draw_scene()
+        preview.canvas.set_fullscreen_enabled(False)
+        return preview
 
     @property
     def view_angles(self):
@@ -126,12 +181,16 @@ class EmbeddingPreview(QWidget):
         positions = np.asarray(positions, dtype=float).reshape(-1, 3)
         return positions @ np.column_stack((right, up)), positions @ direction
 
+    def _set_bulk_opacity(self, value):
+        self.bulk_opacity_label.setText(f"Bulk opacity: {value}%")
+        self._draw_scene()
+
     def _change_projection(self, *_):
         self._zoom_factor = 1.
         self.set_view(*self.projection.currentData())
 
     def set_points(self, positions, colors, sizes, *, cell_corners, labels=(), label_index=None,
-                   outlines="#515961", widths=.4):
+                   outlines="#515961", widths=.4, bulk_mask=None):
         """Replace geometry; keep the camera when only editing styles/labels."""
         positions = np.asarray(positions, dtype=float).reshape(-1, 3)
         corners = np.asarray(cell_corners, dtype=float)
@@ -143,6 +202,9 @@ class EmbeddingPreview(QWidget):
         self._colors, self._sizes = np.asarray(colors), np.asarray(sizes)
         self._outlines = np.broadcast_to(outlines, (len(positions),))
         self._widths = np.broadcast_to(widths, (len(positions),))
+        self._bulk_mask = np.broadcast_to(
+            False if bulk_mask is None else bulk_mask, (len(positions),)
+        ).copy()
         self._labels, self._label_index = labels, label_index
         self._draw_scene()
 
@@ -162,14 +224,20 @@ class EmbeddingPreview(QWidget):
         if len(points):
             self._point_order = np.argsort(depth, kind="stable")
             order = self._point_order
+            bulk_opacity = (self.bulk_opacity_slider.value() / 100.
+                            if self.bulk_opacity_slider is not None else 1.)
+            alphas = np.where(self._bulk_mask[order], bulk_opacity, 1.)
+            faces = to_rgba_array(self._colors[order])
+            edges = to_rgba_array(self._outlines[order])
+            faces[:, 3] *= alphas
+            edges[:, 3] *= alphas
             self._scatter = ax.scatter(
-                *points[order].T, c=self._colors[order], s=self._sizes[order],
-                edgecolors=self._outlines[order], linewidths=self._widths[order], zorder=2,
+                *points[order].T, c=faces, s=self._sizes[order],
+                edgecolors=edges, linewidths=self._widths[order], zorder=2,
             )
-            rings = self._widths > 1
-            if np.any(rings):
-                ax.scatter(*points[rings].T, facecolors="none", edgecolors=self._outlines[rings],
-                           s=self._sizes[rings], linewidths=self._widths[rings], zorder=4)
+            # Draw all marker outlines in this single, depth-sorted collection.
+            # A separate high-zorder selection ring would incorrectly appear
+            # through atoms that are closer to the viewer.
             for point, label in zip(points, self._labels):
                 self._label_artists.append(ax.annotate(
                     label, point, xytext=(6, 0), textcoords="offset points", fontsize=8,
@@ -178,14 +246,36 @@ class EmbeddingPreview(QWidget):
         self._update_labels()
         self._apply_limits()
 
+    def _fit_padding(self):
+        """Logical pixels reserved for the largest scatter marker and its rim.
+
+        Scatter sizes are areas in points squared (independent of camera zoom).
+        Convert the marker radius and half its edge linewidth into canvas pixels;
+        the former fixed 28px margin could clip atoms at larger size settings.
+        """
+        if not len(self._sizes):
+            return 28.
+        areas = np.asarray(self._sizes, dtype=float)
+        outlines = np.asarray(self._widths, dtype=float)
+        radii = (np.sqrt(np.maximum(areas, 0)) + np.maximum(outlines, 0)) / 2
+        radii = radii[np.isfinite(radii)]
+        if not len(radii):
+            return 28.
+        # Qt widget dimensions are logical pixels; Matplotlib's DPI can be
+        # scaled for high-DPI screens, so undo the device-pixel ratio here.
+        px_per_point = self.figure.dpi / (
+            72. * max(self.canvas.devicePixelRatioF(), 1.)
+        )
+        return max(28., float(radii.max()) * px_per_point + 8.)
+
     def _apply_limits(self, *_):
         if not len(self._extent):
             return
         width, height = max(self.canvas.width(), 1), max(self.canvas.height(), 1)
         span = np.ptp(self._extent, axis=0)
-        # Fit the actual projected shape into the *whole* rectangular canvas.
-        # Keep physical aspect, reserving pixel space for markers and labels.
-        padding = 28
+        # Fit projected positions and cell corners, including visible marker
+        # diameters. Leave a small extra gap beyond the outermost atom.
+        padding = self._fit_padding()
         units = max(span[0] / max(width - 2 * padding, 1),
                     span[1] / max(height - 2 * padding, 1), 1e-6)
         centre = (self._extent.min(axis=0) + self._extent.max(axis=0)) / 2 + self._pan

@@ -1,8 +1,14 @@
 """General application settings: visualization and SPR-KKR defaults."""
 from __future__ import annotations
 
+from math import log
+
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QPainter
+
+from ase import Atoms
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -12,13 +18,16 @@ from PyQt6.QtWidgets import (
     QLabel,
     QHBoxLayout,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from ase2sprkkr_gui.gui.application.settings import ApplicationSettings
 from ase2sprkkr_gui.gui.application.viewers import viewer_unavailability
-from ase2sprkkr.physics.winger_seitz_radii import winger_seitz_radii
+from ase2sprkkr_gui.gui.plots.atom_sizes import (
+    AtomAppearance, MAX_ATOM_SIZE_PERCENT, MIN_ATOM_SIZE_PERCENT, marker_areas,
+)
 
 
 _DATASET_MODE_LABELS = (
@@ -36,44 +45,67 @@ def available_viewers() -> tuple[str, ...]:
 
 
 
+# Symmetric logarithmic endpoints (5% and 2000%) around 100%.
+# Numeric editing preserves exact saved percentages between slider ticks.
+_LOG_ATOM_SIZE_RANGE = log(MAX_ATOM_SIZE_PERCENT / 100)
+
+
+def atom_size_from_slider(position: int) -> int:
+    """Map [-100, 100] to radius percentages [5, 2000]."""
+    return round(100 * (MAX_ATOM_SIZE_PERCENT / 100) ** (position / 100))
+
+
+def slider_from_atom_size(percent: int) -> int:
+    """Approximate the position of a saved/entered radius percentage."""
+    return round(100 * log(max(MIN_ATOM_SIZE_PERCENT, min(
+        MAX_ATOM_SIZE_PERCENT, percent
+    )) / 100) / _LOG_ATOM_SIZE_RANGE)
+
+
 class _AtomSizeExample(QWidget):
-    """Static WSR illustration; no potential is available in Settings."""
+    """Use the identical Matplotlib marker areas as the Guided structure preview."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._percent = 100
-        self._relative = True
-        self.setMinimumHeight(100)
+        # Illustrative C/Au pair, at the BCC Fe reference's nearest-neighbour
+        # distance (~2.49 Å for a = 2.87 Å), rounded to 2.5 Å here.
+        # These are real Å coordinates, not a claim about a C–Au crystal.
+        self._atoms = Atoms("CAu", positions=[(0, 0, 0), (2.5, 0, 0)])
+        self.distance_angstrom = self._atoms.get_distance(0, 1)
+        self.figure = Figure(figsize=(3.0, 2.2))
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        # Slightly taller, but compact enough to sit beside the radius options.
+        self.canvas.setFixedSize(285, 215)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.canvas)
+        self.axes = self.figure.add_axes((0, 0, 1, 1))
+        self.axes.set_axis_off()
+        self.markers = None
+        self.set_values(100, True)
 
-    def set_values(self, percent, relative):
-        self._percent, self._relative = percent, relative
-        self.update()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        mean = (winger_seitz_radii["C"] + winger_seitz_radii["Au"]) / 2
-        y = self.height() / 2 - 12
-        for x_fraction, symbol, color in (
-            (.25, "C", "#55595d"), (.75, "Au", "#d8ab36")
-        ):
-            radius = 17.0 * self._percent / 100
-            if self._relative:
-                radius *= winger_seitz_radii[symbol] / mean
-            x = self.width() * x_fraction
-            painter.setPen(QColor("#444444"))
-            painter.setBrush(QColor(color))
-            painter.drawEllipse(
-                int(x - radius), int(y - radius),
-                int(2 * radius), int(2 * radius),
-            )
-            painter.setPen(self.palette().windowText().color())
-            painter.drawText(
-                int(x - 25), self.height() - 26, 50, 22,
-                Qt.AlignmentFlag.AlignCenter, symbol,
-            )
-        painter.end()
+    def set_values(self, percent: int, relative: bool) -> None:
+        # 48 points squared matches the Guided/EmbeddingPreview base area.
+        areas = marker_areas(
+            self._atoms, 48.0,
+            appearance=AtomAppearance(
+                size_percent=percent, relative_sizes=relative,
+                potential_radii=False,
+            ),
+        )
+        self.axes.clear()
+        # Use an Å-scaled view spanning three interatomic distances:
+        # the atoms occupy one third of the 285 px canvas (~95 px apart).
+        d = self.distance_angstrom
+        self.axes.set_xlim(-d, 2 * d)
+        self.axes.set_ylim(0, 1)
+        self.axes.set_axis_off()
+        self.markers = self.axes.scatter(
+            self._atoms.positions[:, 0], [0.5, 0.5], s=areas,
+            c=["#55595d", "#d8ab36"], edgecolors="#333a42",
+            linewidths=0.65,
+        )
+        self.canvas.draw_idle()
 
 
 class GeneralSettingsPage(QFrame):
@@ -93,7 +125,7 @@ class GeneralSettingsPage(QFrame):
         if settings.viewer not in viewers:
             self.viewer.addItem(settings.viewer)
         self.viewer.setCurrentText(settings.viewer)
-        self.viewer.setToolTip("ASE viewer used for atomic structures")
+        self.viewer.setToolTip("Viewer launched by the external visualization action")
         for index in range(self.viewer.count()):
             name = self.viewer.itemText(index)
             reason = viewer_unavailability(name)
@@ -104,31 +136,55 @@ class GeneralSettingsPage(QFrame):
                 self.viewer.setItemData(
                     index, reason, Qt.ItemDataRole.ToolTipRole
                 )
-        visualization_form.addRow("Structure viewer:", self.viewer)
+        visualization_form.addRow("External structure viewer:", self.viewer)
         self.viewer_warning = QLabel(self.visualization_group)
         self.viewer_warning.setWordWrap(True)
         self.viewer_warning.setStyleSheet("color: #cc3333;")
         visualization_form.addRow("", self.viewer_warning)
+        self.viewer.currentTextChanged.connect(self._update_viewer_warning)
+        self._update_viewer_warning()
+        layout.addWidget(self.visualization_group)
 
-        size_row = QWidget(self.visualization_group)
+        self.atom_appearance_group = QGroupBox("Atom appearance", self)
+        atom_form = QFormLayout(self.atom_appearance_group)
+        size_row = QWidget(self.atom_appearance_group)
         size_layout = QHBoxLayout(size_row)
         size_layout.setContentsMargins(0, 0, 0, 0)
         self.atom_size_slider = QSlider(Qt.Orientation.Horizontal, size_row)
-        self.atom_size_slider.setRange(25, 200)
-        self.atom_size_slider.setSingleStep(5)
-        self.atom_size_slider.setValue(settings.atom_size_percent)
-        self.atom_size_label = QLabel(size_row)
-        self.atom_size_label.setMinimumWidth(48)
+        self.atom_size_slider.setRange(-100, 100)
+        self.atom_size_slider.setSingleStep(1)
+        self.atom_size_slider.setPageStep(10)
+        self.atom_size_slider.setToolTip(
+            "Logarithmic atom-radius scale: 5% to 2000%, 100% at the center."
+        )
+        self.atom_size_slider.setValue(
+            slider_from_atom_size(settings.atom_size_percent)
+        )
+        self.atom_size_percent = QSpinBox(size_row)
+        self.atom_size_percent.setRange(
+            MIN_ATOM_SIZE_PERCENT, MAX_ATOM_SIZE_PERCENT
+        )
+        self.atom_size_percent.setSuffix("%")
+        self.atom_size_percent.setValue(settings.atom_size_percent)
+        self.atom_size_percent.setToolTip(
+            "Exact atom-radius scale, applied to all internal structure previews."
+        )
         size_layout.addWidget(self.atom_size_slider, 1)
-        size_layout.addWidget(self.atom_size_label)
-        visualization_form.addRow("Atom size:", size_row)
+        size_layout.addWidget(self.atom_size_percent)
+        atom_form.addRow("Atom size:", size_row)
+        example_row = QWidget(self.atom_appearance_group)
+        example_row_layout = QHBoxLayout(example_row)
+        example_row_layout.setContentsMargins(0, 0, 0, 0)
+        example_row_layout.setSpacing(20)
+        radius_options = QVBoxLayout()
+        radius_options.setSpacing(12)
         self.atom_relative_sizes = QCheckBox(
-            "Use element-dependent Wigner–Seitz radii", self.visualization_group
+            "Use element-dependent Wigner–Seitz radii", example_row
         )
         self.atom_relative_sizes.setChecked(settings.atom_relative_sizes)
-        visualization_form.addRow(self.atom_relative_sizes)
+        radius_options.addWidget(self.atom_relative_sizes)
         self.atom_potential_radii = QCheckBox(
-            "Use potential radii when available", self.visualization_group
+            "Use potential radii when available", example_row
         )
         self.atom_potential_radii.setToolTip(
             "Only use RWS from an ITERATING or CONVERGED potential. "
@@ -136,25 +192,37 @@ class GeneralSettingsPage(QFrame):
         )
         self.atom_potential_radii.setChecked(settings.atom_potential_radii)
         self.atom_potential_radii.setEnabled(self.atom_relative_sizes.isChecked())
-        visualization_form.addRow(self.atom_potential_radii)
+        radius_options.addWidget(self.atom_potential_radii)
+        radius_options.addStretch(1)
+        example_row_layout.addLayout(radius_options)
         self.atom_relative_sizes.toggled.connect(
             self.atom_potential_radii.setEnabled
         )
-        self.atom_size_example = _AtomSizeExample(self.visualization_group)
-        visualization_form.addRow("Example (C / Au):", self.atom_size_example)
-        note = QLabel(
-            "Preview uses static WSR. Potential radii are site-dependent "
-            "and used only for eligible loaded potentials.",
-            self.visualization_group,
+
+        example_column = QWidget(example_row)
+        example_column_layout = QVBoxLayout(example_column)
+        example_column_layout.setContentsMargins(0, 0, 0, 0)
+        example_column_layout.setSpacing(3)
+        self.atom_size_example = _AtomSizeExample(example_column)
+        example_column_layout.addWidget(self.atom_size_example)
+        self.atom_example_caption = QLabel(
+            f"Example (C / Au) · distance {self.atom_size_example.distance_angstrom:.1f} Å",
+            example_column,
         )
-        note.setWordWrap(True)
-        visualization_form.addRow("", note)
-        self.atom_size_slider.valueChanged.connect(self._update_atom_preview)
+        self.atom_example_caption.setToolTip(
+            "Illustrative centre-to-centre separation, comparable to the BCC Fe "
+            "nearest-neighbour distance for a = 2.87 Å."
+        )
+        self.atom_example_caption.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        example_column_layout.addWidget(self.atom_example_caption)
+        example_row_layout.addWidget(example_column)
+        example_row_layout.addStretch(1)
+        atom_form.addRow("", example_row)
+        self.atom_size_slider.valueChanged.connect(self._size_slider_changed)
+        self.atom_size_percent.valueChanged.connect(self._size_percent_changed)
         self.atom_relative_sizes.toggled.connect(self._update_atom_preview)
         self._update_atom_preview()
-        self.viewer.currentTextChanged.connect(self._update_viewer_warning)
-        self._update_viewer_warning()
-        layout.addWidget(self.visualization_group)
+        layout.addWidget(self.atom_appearance_group)
 
         self.sprkkr_group = QGroupBox("SPR-KKR", self)
         sprkkr_form = QFormLayout(self.sprkkr_group)
@@ -188,11 +256,21 @@ class GeneralSettingsPage(QFrame):
         layout.addWidget(self.python_shell_group)
         layout.addStretch(1)
 
+    def _size_slider_changed(self, position: int) -> None:
+        self.atom_size_percent.blockSignals(True)
+        self.atom_size_percent.setValue(atom_size_from_slider(position))
+        self.atom_size_percent.blockSignals(False)
+        self._update_atom_preview()
+
+    def _size_percent_changed(self, percent: int) -> None:
+        self.atom_size_slider.blockSignals(True)
+        self.atom_size_slider.setValue(slider_from_atom_size(percent))
+        self.atom_size_slider.blockSignals(False)
+        self._update_atom_preview()
+
     def _update_atom_preview(self, *_args) -> None:
-        percent = self.atom_size_slider.value()
-        self.atom_size_label.setText(f"{percent}%")
         self.atom_size_example.set_values(
-            percent, self.atom_relative_sizes.isChecked()
+            self.atom_size_percent.value(), self.atom_relative_sizes.isChecked()
         )
 
     def selected_viewer_unavailability(self) -> str | None:
