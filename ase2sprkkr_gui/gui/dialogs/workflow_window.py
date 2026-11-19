@@ -164,7 +164,7 @@ class WorkflowWindow(QMainWindow):
         structure_scroll.setAlignment(Qt.AlignmentFlag.AlignTop)
         structure_body = QWidget(structure_scroll)
         structure_body_layout = QVBoxLayout(structure_body)
-        structure_body_layout.setContentsMargins(0, SPACE_SM, SPACE_SM, 0)
+        structure_body_layout.setContentsMargins(0, 0, SPACE_SM, 0)
         structure_body_layout.setSpacing(SPACE_XL)
         structure_body_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self._structure_overview = StructureOverviewWidget(structure_body)
@@ -199,6 +199,8 @@ class WorkflowWindow(QMainWindow):
 
         self._actions = WorkflowActionsWidget(content, column="calculate")
         self._actions.commandRequested.connect(self.execute_workflow_command)
+        for cards in (self._structure_actions, self._actions):
+            cards.naturalCardHeightChanged.connect(self._sync_action_card_heights)
         action_scroll = QScrollArea(content)
         action_scroll.setObjectName("workflowActionScrollArea")
         action_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -316,6 +318,14 @@ class WorkflowWindow(QMainWindow):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([880, 380])
 
+    def _sync_action_card_heights(self) -> None:
+        height = max(
+            self._structure_actions.natural_card_height,
+            self._actions.natural_card_height,
+        )
+        self._structure_actions.set_uniform_card_height(height)
+        self._actions.set_uniform_card_height(height)
+
     def _refresh(self) -> None:
         plan = self._workflow_planner.for_workspace(
             self.controller,
@@ -336,7 +346,7 @@ class WorkflowWindow(QMainWindow):
             "Structure" if atoms is not None else "Start with..."
         )
         self._subtitle.setText(plan.subtitle)
-        self._subtitle.setVisible(atoms is None or invalid_cluster)
+        self._subtitle.setVisible(bool(plan.subtitle) and (atoms is None or invalid_cluster))
         self._structure_actions.set_plan(plan)
         self._actions.set_plan(plan)
         if atoms is None:

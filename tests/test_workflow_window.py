@@ -144,6 +144,7 @@ def test_structure_and_calculation_columns_track_workspace_state(tmp_path):
         }
 
     assert window._structure_title.text() == "Start with..."
+    assert window._subtitle.isHidden()
     assert window.findChild(QLabel, "workflowCalculateTitle").text() == "Calculate"
     assert "Create a 3D Structure" in names(window._structure_actions)
     assert "Load a Structure" in names(window._structure_actions)
@@ -190,6 +191,32 @@ def test_column_headings_align_and_results_resize_both_action_columns(tmp_path):
     headings = (window._structure_title, calculate, results)
     assert len({heading.font().pointSizeF() for heading in headings}) == 1
     assert len({heading.mapTo(window, QPoint(0, 0)).y() for heading in headings}) == 1
+
+    # The sections and their first action cards must share a top baseline,
+    # not just the three top-level column titles.
+    create_heading = next(
+        label
+        for label in window._structure_actions.findChildren(QLabel, "workflowActionGroupLabel")
+        if label.text() == "Create structure"
+    )
+    custom_heading = next(
+        label
+        for label in window._actions.findChildren(QLabel, "workflowActionGroupLabel")
+        if label.text() == "Custom"
+    )
+    assert create_heading.mapTo(window, QPoint(0, 0)).y() == custom_heading.mapTo(window, QPoint(0, 0)).y()
+
+    create_card = next(
+        card
+        for card in window._structure_actions.findChildren(QAbstractButton)
+        if card.accessibleName() == "Create a 3D Structure"
+    )
+    custom_card = next(
+        card
+        for card in window._actions.findChildren(QAbstractButton)
+        if card.accessibleName() == "Custom input file"
+    )
+    assert create_card.mapTo(window, QPoint(0, 0)).y() == custom_card.mapTo(window, QPoint(0, 0)).y()
 
     splitter = window._layout_splitter
     assert isinstance(splitter, QSplitter)
@@ -698,4 +725,30 @@ def test_guided_structure_sidebar_tracks_current_structure(tmp_path):
     application.processEvents()
     assert inspector.isHidden()
     assert window._subtitle.isVisible()
+    window.close()
+
+def test_action_cards_are_equal_height_across_both_guided_columns(tmp_path):
+    application = QApplication.instance() or QApplication([])
+    _gui, window = _workflow(tmp_path)
+    window.show()
+    application.processEvents()
+
+    def card_heights():
+        cards = (
+            window._structure_actions.findChildren(QAbstractButton)
+            + window._actions.findChildren(QAbstractButton)
+        )
+        assert cards
+        return {card.height() for card in cards}
+
+    assert len(card_heights()) == 1
+    window.controller.replace_structure(
+        Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True)
+    )
+    application.processEvents()
+    assert len(card_heights()) == 1
+
+    window._layout_splitter.moveSplitter(window._layout_splitter.sizes()[0] - 60, 1)
+    application.processEvents()
+    assert len(card_heights()) == 1
     window.close()
