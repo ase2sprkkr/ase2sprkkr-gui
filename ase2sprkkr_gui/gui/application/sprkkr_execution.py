@@ -16,7 +16,7 @@ from ase2sprkkr_gui.gui.application.execution_cancellation import (
 )
 from ase2sprkkr_gui.gui.application.result_loading import LoadedResult, load_result
 from ase2sprkkr_gui.gui.application.workspace_controller import CalculationRequest
-from ase2sprkkr_gui.gui.input_parameters.dataset import dataset_value, filename_component
+from ase2sprkkr_gui.gui.input_parameters.dataset import dataset_value
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ class SprkkrExecution:
         status: Callable[[str], None] | None = None,
         warning: Callable[[str], None] | None = None,
         persistent_job_changed: Callable[[str], None] | None = None,
+        submitted: Callable[[], None] | None = None,
     ) -> None:
         self.request = request
         self.cancellation = cancellation
@@ -46,15 +47,15 @@ class SprkkrExecution:
         self._status = status or (lambda _text: None)
         self._warning = warning or (lambda _text: None)
         self._persistent_job_changed = persistent_job_changed
+        self._submitted = submitted
 
     def file_names(self) -> tuple[str, str, str]:
         """Return input, potential and output filename templates for the request."""
         dataset = dataset_value(self.request.input_parameters)
         if dataset is None:
             return "%a_%T.inp", "%a.pot", "%a_%T.out"
-        base = filename_component(dataset)
-        if not base:
-            return "%a_%T.inp", "%a.pot", "%a_%T.out"
+        # DATASET is literal. Escape the percent markers used by ASE2SPRKKR.
+        base = dataset.replace("%", "%%")
         return f"{base}_%T.inp", f"{base}.pot", f"{base}_%T.out"
 
     def _with_mpi_warnings(self, operation):
@@ -120,6 +121,7 @@ class SprkkrExecution:
                 project=self._project_context(),
                 restart_scf=self.request.restart_scf,
                 clear_cache=self.request.clear_cache,
+                create_subdirs=True,
             )
         )
 
@@ -140,6 +142,7 @@ class SprkkrExecution:
             output_file=False,
             empty_spheres=False,
             restart_scf=self.request.restart_scf,
+            create_subdirs=True,
         )
 
     def _notify_persistent_job_changed(self, runner: Any) -> None:
@@ -162,6 +165,14 @@ class SprkkrExecution:
             # the persistent RunRecord. The observer receives only its stable id
             # and must reload authoritative metadata from the store.
             self._notify_persistent_job_changed(runner)
+        # submit() returned successfully: ASE2SPRKKR has prepared its input
+        # files and handed the calculation to the backend. Result completion
+        # and parsing are unrelated to whether those inputs were saved.
+        if self._submitted is not None:
+            try:
+                self._submitted()
+            except Exception:  # noqa: BLE001 - observers must not fail a launched job
+                logger.exception("Submission observer failed")
         if self.cancellation.requested:
             raise ExecutionCancelled
         return runner
