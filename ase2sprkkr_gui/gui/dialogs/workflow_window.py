@@ -64,6 +64,7 @@ from ase2sprkkr_gui.gui.workflow.model import (
     EditStructure,
     SaveStructure,
     LoadHostPotential,
+    AttachHostPotential,
     CreateHostPotential,
     WorkflowCommand,
     WorkflowPlan,
@@ -396,13 +397,20 @@ class WorkflowWindow(QMainWindow):
             self._visualize_structure()
             return
         if isinstance(command, EditStructure):
-            structure_flows.edit_site_elements(self.controller, self)
+            structure_flows.edit_structure(
+                self.controller, self, recent_files=self.recent_history
+            )
             return
         if isinstance(command, SaveStructure):
             self._save_structure()
             return
         if isinstance(command, LoadHostPotential):
             file_flows.load_host_potential(
+                self.controller, self.recent_history, self
+            )
+            return
+        if isinstance(command, AttachHostPotential):
+            file_flows.attach_host_potential(
                 self.controller, self.recent_history, self
             )
             return

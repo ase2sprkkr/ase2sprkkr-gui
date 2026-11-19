@@ -62,8 +62,17 @@ class _PendingDisplacement:
 class BuildEmbeddingDialog(QDialog):
     """Build/edit a cluster without mutating its periodic host."""
 
-    def __init__(self, atoms, parent: QWidget | None = None):
+    HELP_TEXT = (
+        "Select a repeated host cell, then include or modify individual sites. "
+        "Only included sites are written to the cluster; the host remains unchanged."
+    )
+
+    def __init__(self, atoms, parent: QWidget | None = None, *, embedded=False):
         super().__init__(parent)
+        self._embedded = embedded
+        self._applied = False
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
         host, cluster = embedding_source(atoms)
         self.draft = EmbeddingDraft(host, cluster)
         self.undo_stack = EmbeddingUndoStack(self.draft, self)
@@ -114,17 +123,34 @@ class BuildEmbeddingDialog(QDialog):
         QApplication.instance().focusChanged.connect(self._editing_focus_changed)
         QApplication.instance().installEventFilter(self)
 
+    def update_host_geometry(self, host) -> None:
+        """Refresh live host coordinates without replacing the Embedded draft."""
+        if host is self.draft.geometry_host:
+            return
+        if self._pending_displacement is not None:
+            if self._unfinished_numbers():
+                raise ValueError("Finish the pending displacement before updating the host")
+            self._commit_pending_displacement()
+        self.draft.set_geometry_host(host)
+        self.undo_stack.end_edit()
+        self._expansion_key = None  # Geometry-dependent radius/shell previews.
+        self._expansion_sites.clear()
+        self._global_timer.stop()
+        self._local_timer.stop()
+        self._refresh_cells()
+        if self._unfinished_numbers() or self._has_occupation_buffer():
+            # Never overwrite invalid, unfinished text in live input controls.
+            self._update_symmetry_preview()
+            self._refresh_summary()
+        else:
+            self._refresh_sites()
+        self._update_history_actions()
+        self._schedule_global_render()
+        self._schedule_local_render()
+        self._schedule_expansion_preview()
+
     def _build_ui(self):
         root = QVBoxLayout(self)
-        hint = QLabel(
-            "Select a repeated host cell, then include or modify individual sites. "
-            "Only included sites are written to the cluster; the host remains unchanged."
-        )
-        hint.setWordWrap(True)
-        root.addWidget(hint)
-
-        self.centre_label = QLabel()
-        root.addWidget(self.centre_label)
         body = QSplitter(Qt.Orientation.Vertical, self)
         body.setChildrenCollapsible(False)
         root.addWidget(body, 1)
@@ -183,6 +209,7 @@ class BuildEmbeddingDialog(QDialog):
         self.cells.cellSelected.connect(self._cell_changed)
         left_v.addWidget(self.cells, 1)
         self.symmetric = QCheckBox("Apply actions to symmetry-equivalent sites")
+        self.symmetric.setChecked(True)
         self.symmetric.setToolTip(
             "Include, Exclude, occupation and displacement affect all "
             "symmetry-equivalent host sites when checked. When unchecked, "
@@ -200,14 +227,60 @@ class BuildEmbeddingDialog(QDialog):
         details_panel = QWidget(splitter)
         details_layout = QVBoxLayout(details_panel)
         details_layout.setContentsMargins(0, 0, 0, 0)
+        # The centre and expansion settings apply to the whole cluster.
+        # Show the centre heading and its value on one line, with the action
+        # for choosing a new centre next to the per-cell site selection.
+        options = QGroupBox(details_panel)
+        options_layout = QVBoxLayout(options)
+        self.centre_label = QLabel(options)
+        self.centre_label.setTextFormat(Qt.TextFormat.RichText)
+        self.centre_label.setWordWrap(False)
+        options_layout.addWidget(self.centre_label)
+        opt_row = QHBoxLayout()
+        options_layout.addLayout(opt_row)
+        opt_row.addWidget(QLabel("Radius (Å):"))
+        self.radius = QDoubleSpinBox()
+        self.radius.setRange(0, 1000)
+        self.radius.setDecimals(2)
+        self.radius.setValue(5.0)
+        self.radius.valueChanged.connect(self._schedule_expansion_preview)
+        opt_row.addWidget(self.radius)
+        self.add_radius_button = QPushButton("Include within radius")
+        self.add_radius_button.clicked.connect(self._add_radius)
+        opt_row.addWidget(self.add_radius_button)
+        opt_row.addWidget(QLabel("Coordination shells:"))
+        self.shells = QSpinBox()
+        self.shells.setRange(0, 50)
+        self.shells.setValue(1)
+        self.shells.valueChanged.connect(self._schedule_expansion_preview)
+        opt_row.addWidget(self.shells)
+        self.add_shells_button = QPushButton("Include shells")
+        self.add_shells_button.clicked.connect(self._add_shells)
+        opt_row.addWidget(self.add_shells_button)
+        opt_row.addStretch(1)
+        self.expansion_info = QLabel()
+        self.expansion_info.setWordWrap(True)
+        self.expansion_info.hide()
+        options_layout.addWidget(self.expansion_info)
+        details_layout.addWidget(options)
+
         details_splitter = QSplitter(Qt.Orientation.Horizontal, details_panel)
         details_splitter.setChildrenCollapsible(False)
         details_layout.addWidget(details_splitter, 1)
 
         site_group = QGroupBox("Sites in selected cell", details_splitter)
         site_layout = QVBoxLayout(site_group)
+        site_header = QHBoxLayout()
         self.cell_label = QLabel()
-        site_layout.addWidget(self.cell_label)
+        site_header.addWidget(self.cell_label)
+        site_header.addStretch(1)
+        self.centre_button = QPushButton("Use selected site as cluster centre", site_group)
+        self.centre_button.setToolTip(
+            "Set the host site used for symmetry and radius/shell expansion"
+        )
+        self.centre_button.clicked.connect(self._set_centre)
+        site_header.addWidget(self.centre_button)
+        site_layout.addLayout(site_header)
         self.sites = QTableWidget(site_group)
         self.sites.setColumnCount(4)
         self.sites.setHorizontalHeaderLabels(
@@ -228,10 +301,6 @@ class BuildEmbeddingDialog(QDialog):
         self.exclude_button = QPushButton("Exclude")
         self.exclude_button.clicked.connect(self._exclude)
         site_actions.addWidget(self.exclude_button)
-        self.centre_button = QPushButton("Use as symmetry centre")
-        self.centre_button.setToolTip("Centre for point symmetry and radius/shell expansion")
-        self.centre_button.clicked.connect(self._set_centre)
-        site_actions.addWidget(self.centre_button)
         site_layout.addLayout(site_actions)
         details_splitter.addWidget(site_group)
 
@@ -279,36 +348,6 @@ class BuildEmbeddingDialog(QDialog):
         details_splitter.setSizes([510, 500])
         splitter.addWidget(details_panel)
         splitter.setSizes([350, 1010])
-
-        options = QGroupBox("Expand cluster around centre")
-        options_layout = QVBoxLayout(options)
-        opt_row = QHBoxLayout()
-        options_layout.addLayout(opt_row)
-        opt_row.addWidget(QLabel("Radius (Å):"))
-        self.radius = QDoubleSpinBox()
-        self.radius.setRange(0, 1000)
-        self.radius.setDecimals(2)
-        self.radius.setValue(5.0)
-        self.radius.valueChanged.connect(self._schedule_expansion_preview)
-        opt_row.addWidget(self.radius)
-        self.add_radius_button = QPushButton("Add radius")
-        self.add_radius_button.clicked.connect(self._add_radius)
-        opt_row.addWidget(self.add_radius_button)
-        opt_row.addWidget(QLabel("Coordination shells:"))
-        self.shells = QSpinBox()
-        self.shells.setRange(0, 50)
-        self.shells.setValue(1)
-        self.shells.valueChanged.connect(self._schedule_expansion_preview)
-        opt_row.addWidget(self.shells)
-        self.add_shells_button = QPushButton("Add shells")
-        self.add_shells_button.clicked.connect(self._add_shells)
-        opt_row.addWidget(self.add_shells_button)
-        opt_row.addStretch(1)
-        self.expansion_info = QLabel()
-        self.expansion_info.setWordWrap(True)
-        self.expansion_info.hide()
-        options_layout.addWidget(self.expansion_info)
-        details_layout.addWidget(options)
 
         preview_splitter = QSplitter(Qt.Orientation.Horizontal, self)
 
@@ -404,8 +443,17 @@ class BuildEmbeddingDialog(QDialog):
         width = max(button.sizeHint().width() for button in history_buttons + standard_buttons)
         for button in history_buttons + standard_buttons:
             button.setFixedWidth(width)
-        footer.addStretch(1)
+        if self._embedded:
+            footer.addStretch(1)
+        else:
+            self.hint = QLabel(self.HELP_TEXT, self)
+            self.hint.setWordWrap(True)
+            footer.addWidget(self.hint, 1)
         footer.addWidget(self.buttons)
+        if self._embedded:
+            # The parent Structure Editor owns Apply / Cancel. Undo and redo
+            # remain local to the embedded-site editing draft.
+            self.buttons.hide()
         root.addLayout(footer)
 
     def _show_plot_hint(self):
@@ -596,7 +644,7 @@ class BuildEmbeddingDialog(QDialog):
         return tuple(cell)
 
     def _cell_offsets(self):
-        atoms = getattr(self.draft.host, "atoms", self.draft.host)
+        atoms = getattr(self.draft.geometry_host, "atoms", self.draft.geometry_host)
         return cell_ring_offsets(np.asarray(atoms.cell)[list(self._plane_axes())],
                                  self.cell_rings.value())
 
@@ -611,7 +659,7 @@ class BuildEmbeddingDialog(QDialog):
         return cells
 
     def _refresh_cells(self, *_):
-        origin, cell = embedding_cell(self.draft.host)
+        origin, cell = embedding_cell(self.draft.geometry_host)
         axes = self._plane_axes()
         if self.draft.dimension == 2:
             first = cell[0] / np.linalg.norm(cell[0])
@@ -639,7 +687,7 @@ class BuildEmbeddingDialog(QDialog):
         entry = self.draft.entries.get(site)
         if entry is None:
             return False
-        return (entry.occupation != site.occupation(self.draft.host)
+        return (entry.occupation != site.occupation(self.draft.geometry_host)
                 or np.linalg.norm(entry.displacement) > 1e-8)
 
     def _cell_changed(self, cell):
@@ -673,7 +721,7 @@ class BuildEmbeddingDialog(QDialog):
                 name += f" · N5={site.cell_index}"
             labels = (
                 name,
-                occupation_label(site.occupation(self.draft.host)),
+                occupation_label(site.occupation(self.draft.geometry_host)),
                 occupation_label(entry.occupation) if entry else "—",
                 "Yes" if entry else "No",
             )
@@ -764,9 +812,13 @@ class BuildEmbeddingDialog(QDialog):
             self.displacement_info.setText("Select one or more sites")
             return
         occupations = [self.draft.entries[s].occupation if s in self.draft.entries
-                       else s.occupation(self.draft.host) for s in self._selected_sites]
-        displacements = [self.draft.entries[s].displacement if s in self.draft.entries
-                         else np.zeros(3) for s in self._selected_sites]
+                       else s.occupation(self.draft.geometry_host) for s in self._selected_sites]
+        displacements = [
+            self.draft.display_displacement(
+                self.draft.entries[s].displacement if s in self.draft.entries
+                else np.zeros(3)
+            ) for s in self._selected_sites
+        ]
         count = len(self._selected_sites)
         common = all(value == occupations[0] for value in occupations)
         self.occupation_info.setVisible(not common)
@@ -784,13 +836,15 @@ class BuildEmbeddingDialog(QDialog):
         if not preserve_occupation:
             self._occupation_edit_key = None
             self.occupation.set_occupation(
-                entry.occupation if entry else site.occupation(self.draft.host)
+                entry.occupation if entry else site.occupation(self.draft.geometry_host)
             )
             # The host occupation is the original value even when starting
             # a brand-new embedded cluster. Restore handles every target's
             # own host occupation when several sites are selected.
-            self.occupation.set_initial_occupation(site.occupation(self.draft.host))
-        values = entry.displacement if entry else (0, 0, 0)
+            self.occupation.set_initial_occupation(site.occupation(self.draft.geometry_host))
+        values = self.draft.display_displacement(
+            entry.displacement if entry else (0, 0, 0)
+        )
         for spin, value in zip(self.deltas, values):
             spin.blockSignals(True)
             spin.setValue(float(value))
@@ -915,7 +969,7 @@ class BuildEmbeddingDialog(QDialog):
         self._apply_pending_displacement()
         def action():
             targets = self._targets()
-            occupations = {site: site.occupation(self.draft.host) for site in targets}
+            occupations = {site: site.occupation(self.draft.geometry_host) for site in targets}
             if not self._confirm_occupation_overwrite(occupations):
                 return
             self._record_edit("Restore occupations", lambda: self.draft.reset_occupation(targets))
@@ -944,8 +998,13 @@ class BuildEmbeddingDialog(QDialog):
         pending, self._pending_displacement = self._pending_displacement, None
         if pending is not None:
             if not pending.symmetric and all(
-                np.array_equal(self.draft.entries[site].displacement
-                               if site in self.draft.entries else np.zeros(3), pending.vector)
+                np.allclose(
+                    self.draft.display_displacement(
+                        self.draft.entries[site].displacement
+                        if site in self.draft.entries else np.zeros(3)
+                    ),
+                    pending.vector, atol=1e-10, rtol=0,
+                )
                 for site in pending.sites
             ):
                 self._update_history_actions()
@@ -1039,7 +1098,8 @@ class BuildEmbeddingDialog(QDialog):
     def _refresh_summary(self):
         center = self.draft.center
         self.centre_label.setText(
-            f"Symmetry / expansion centre: host site #{center.original_site + 1} in {center.cell_index}"
+            f"<b>Cluster centre:</b> Host site #{center.original_site + 1} "
+            f"in cell {center.cell_index}"
         )
         included = len(self.draft.entries)
         changed = sum(self._is_modified(site) for site in self.draft.entries)
@@ -1084,8 +1144,8 @@ class BuildEmbeddingDialog(QDialog):
 
     def _selected_cell_corners(self):
         """Reference cell outline, with no leads or vacuum in the 2D detail."""
-        origin, cell = embedding_cell(self.draft.host)
-        atoms = getattr(self.draft.host, "atoms", self.draft.host)
+        origin, cell = embedding_cell(self.draft.geometry_host)
+        atoms = getattr(self.draft.geometry_host, "atoms", self.draft.geometry_host)
         shift = np.asarray(self._selected_cell) @ np.asarray(atoms.cell)[:self.draft.dimension]
         return corner_indices.T @ cell + origin + shift
 
@@ -1093,8 +1153,11 @@ class BuildEmbeddingDialog(QDialog):
         points, colors, sizes, outlines, widths = [], [], [], [], []
         for site in sites:
             entry = self.draft.entries.get(site)
-            displacement = entry.displacement if entry is not None else 0
-            points.append(site.position(self.draft.host) + displacement)
+            displacement = (
+                self.draft.display_displacement(entry.displacement)
+                if entry is not None else 0
+            )
+            points.append(site.position(self.draft.geometry_host) + displacement)
             color, size, outline, width = self._site_style(site, local=detail)
             colors.append(color)
             sizes.append(size)
@@ -1116,7 +1179,7 @@ class BuildEmbeddingDialog(QDialog):
         Native 2D lead sites are visible in the whole-structure view but are
         excluded from the transition-region view and the editable cell.
         """
-        host_atoms = getattr(self.draft.host, "atoms", self.draft.host)
+        host_atoms = getattr(self.draft.geometry_host, "atoms", self.draft.geometry_host)
         indices = (
             sorted(self.draft.allowed) if allowed_only
             else range(len(host_atoms))
@@ -1172,7 +1235,7 @@ class BuildEmbeddingDialog(QDialog):
                 neighbour[axes[0]] += x
                 neighbour[axes[1]] += y
                 extra_cells.add(tuple(neighbour))
-        atoms = getattr(self.draft.host, "atoms", self.draft.host)
+        atoms = getattr(self.draft.geometry_host, "atoms", self.draft.geometry_host)
         indices = (sorted(self.draft.allowed)
                    if self.draft.dimension == 2 and self.global_scope.currentData() == "layer"
                    else range(len(atoms)))
@@ -1215,6 +1278,7 @@ class BuildEmbeddingDialog(QDialog):
         self._refresh_sites()
 
     def _accept(self):
+        self._applied = False
         self._apply_pending_displacement()
         def action():
             if self._selected_site is not None and not self.occupation.is_valid():
@@ -1240,8 +1304,48 @@ class BuildEmbeddingDialog(QDialog):
                 if self.draft.is_unchanged()
                 else self.draft.to_atoms(allow_radial_reset=radial_reset)
             )
-            self.accept()
+            self._applied = True
+            if not self._embedded:
+                self.accept()
         self._guard(action)
+
+    def has_unapplied_changes(self) -> bool:
+        """Include both changed cluster data and unfinished input controls."""
+        return (
+            not self.draft.is_unchanged()
+            or self._pending_displacement is not None
+            or bool(self._unfinished_numbers())
+            or (self._selected_site is not None and self._has_occupation_buffer())
+        )
+
+    def finalize_embedded(self) -> bool:
+        """Validate and export the draft only at the outer Apply Structure."""
+        if not self._embedded:
+            raise RuntimeError("finalize_embedded is for inline editors")
+        if (self._unfinished_numbers()
+                or (self._selected_site is not None
+                    and self._has_occupation_buffer())):
+            QMessageBox.warning(
+                self, "Incomplete Cluster Edit",
+                "Finish or restore incomplete site occupations and displacements "
+                "before applying the structure.",
+            )
+            return False
+        self._accept()
+        return self._applied
+
+    def closeEvent(self, event):
+        # This editor installs application-wide listeners; an inline tab can
+        # be replaced several times in a single structure editing session.
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+            for slot in (self._expansion_focus_changed, self._editing_focus_changed):
+                try:
+                    app.focusChanged.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+        super().closeEvent(event)
 
 
 def select_build_embedding_structure(atoms, parent: QWidget | None = None):

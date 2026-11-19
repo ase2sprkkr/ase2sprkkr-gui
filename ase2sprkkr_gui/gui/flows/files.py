@@ -228,6 +228,12 @@ def load_embedded_cluster(
         if decision != QMessageBox.StandardButton.Yes:
             return False
 
+    # A freshly parsed CLUPOT has no GUI centre. Assign its geometrical
+    # centre on load; metadata stays on these cluster atoms, not on the host.
+    if "sprkkr_embedding" in getattr(cluster, "arrays", {}):
+        from ase2sprkkr_gui.ase.embedding import reset_cluster_center
+        reset_cluster_center(cluster)
+
     change = controller.replace_structure(
         cluster,
         directory=str(path.parent),
@@ -705,6 +711,33 @@ def ensure_embedded_host_potential(
 
 
 def load_host_potential(
+    controller: WorkspaceController,
+    recent_files: RecentFiles,
+    parent: QWidget,
+) -> bool:
+    """Load a periodic host as a new structure, replacing the active cluster."""
+    file_path, _ = QFileDialog.getOpenFileName(
+        parent, "Load Host Potential as Structure", controller.directory or "",
+        "SPR-KKR host POTFIL (*.pot *.pot_new);;All Files (*)",
+    )
+    if not file_path:
+        return False
+    path = Path(file_path).expanduser().resolve()
+    try:
+        if Potential.is_cluster_file(path):
+            QMessageBox.warning(
+                parent, "Not a Host Potential",
+                "This file contains an embedded cluster, not a periodic "
+                "host potential. Use Load a Structure to open a CLUPOT.",
+            )
+            return False
+    except Exception as exc:  # noqa: BLE001 - native file identification
+        QMessageBox.critical(parent, "Host Potential Load Error", str(exc))
+        return False
+    return load_structure(controller, recent_files, path, parent)
+
+
+def attach_host_potential(
     controller: WorkspaceController,
     recent_files: RecentFiles,
     parent: QWidget,

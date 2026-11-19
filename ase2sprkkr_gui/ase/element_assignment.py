@@ -65,6 +65,8 @@ class ElementAssignmentDraft:
         self._original_partition = tuple(
             tuple(site.origins) for site in self.sites
         )
+        self._initial_cell = self._cell.copy()
+        self._initial_sites = self._site_snapshot()
 
     @property
     def cell(self) -> np.ndarray:
@@ -73,6 +75,13 @@ class ElementAssignmentDraft:
 
     def set_cell_component(self, row: int, column: int, value: float) -> None:
         self._cell[row, column] = float(value)
+
+    def set_cell(self, cell) -> None:
+        """Set all lattice vectors atomically, preserving fractional positions."""
+        array = np.asarray(cell, dtype=float)
+        if array.shape != (3, 3) or not np.all(np.isfinite(array)):
+            raise ValueError("Cell must be a finite 3 × 3 matrix")
+        self._cell = array.copy()
 
     def split_site(self, site: AssignmentSite) -> tuple[AssignmentSite, ...]:
         """Replace a multi-position site by uniquely labelled single sites."""
@@ -222,6 +231,25 @@ class ElementAssignmentDraft:
     def is_valid(self) -> bool:
         return bool(self.sites) and all(
             self.is_site_valid(site) for site in self.sites
+        )
+
+    def _site_snapshot(self) -> tuple:
+        """Capture editable site data, independent of Qt and the source Atoms."""
+        return tuple(
+            (
+                site.label,
+                tuple(tuple(float(x) for x in row) for row in site.positions),
+                tuple(site.origins),
+                tuple((entry.symbol, entry.value) for entry in site.occupancies),
+            )
+            for site in self.sites
+        )
+
+    def is_unchanged(self) -> bool:
+        """No structure edit was made (including a split or added position)."""
+        return (
+            np.array_equal(self._cell, self._initial_cell)
+            and self._site_snapshot() == self._initial_sites
         )
 
     def apply(self, atoms: Atoms | None = None) -> Atoms:

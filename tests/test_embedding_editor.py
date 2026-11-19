@@ -18,7 +18,11 @@ from ase2sprkkr.sprkkr.embedding_geometry import HostSite
 
 from ase2sprkkr_gui.ase.embedding import (
     EmbeddingDraft,
+    GUI_CLUSTER_CENTER,
     cell_ring_offsets,
+    cluster_center,
+    reset_cluster_center,
+    set_cluster_center,
     embedding_source,
     occupation_label,
     parse_occupation,
@@ -90,6 +94,64 @@ def test_draft_creates_explicit_cluster_without_mutating_host():
     assert parent.get_chemical_symbols() == ["Cu"]
 
 
+def test_loaded_cluster_centre_uses_geometry_not_first_native_site():
+    from ase2sprkkr import SPRKKRAtoms
+
+    parent = host()
+    cluster = SPRKKRAtoms.from_embedding(parent, [
+        (0, (-2, 0, 0), "Cu"),
+        (0, (0, 0, 0), "Cu"),
+        (0, (1, 0, 0), "Cu"),
+    ])
+    assert EmbeddingDraft(parent, cluster).center == HostSite(0, (0, 0, 0))
+    assert GUI_CLUSTER_CENTER not in cluster.info  # Merely opening is read-only.
+    reset_cluster_center(cluster)
+    assert cluster.info[GUI_CLUSTER_CENTER] == (0, 0, 0, 0, 0, 0)
+
+
+def test_explicit_centre_survives_apply_copy_and_reopening_without_rebuild():
+    from ase2sprkkr import SPRKKRAtoms
+
+    parent = host()
+    original = SPRKKRAtoms.from_embedding(parent, [
+        (0, (-2, 0, 0), "Cu"),
+        (0, (0, 0, 0), "Cu"),
+        (0, (1, 0, 0), "Cu"),
+    ])
+    draft = EmbeddingDraft(parent, original)
+    selected = HostSite(0, (1, 0, 0))
+    draft.set_center(selected)
+    assert not draft.is_unchanged()
+    assert not draft.would_discard_radial_data()
+    result = draft.to_atoms()
+    assert result is not original
+    assert GUI_CLUSTER_CENTER not in original.info
+    assert result.info[GUI_CLUSTER_CENTER] == (0, 1, 0, 0, 0, 0)
+    reopened = EmbeddingDraft(parent, result.copy())
+    assert reopened.center == selected
+    assert reopened.is_unchanged()
+    assert result.embedding_host is parent
+
+
+def test_replacement_cluster_never_inherits_previous_centre():
+    from ase2sprkkr import SPRKKRAtoms
+
+    parent = host()
+    original = SPRKKRAtoms.from_embedding(parent, [
+        (0, (-2, 0, 0), "Cu"),
+        (0, (0, 0, 0), "Cu"),
+        (0, (1, 0, 0), "Cu"),
+    ])
+    set_cluster_center(original, HostSite(0, (1, 0, 0)))
+    replacement = SPRKKRAtoms.from_embedding(parent, [
+        (0, (-2, 0, 0), "Cu"), (0, (0, 0, 0), "Cu"),
+    ])
+    assert GUI_CLUSTER_CENTER not in replacement.info
+    assert EmbeddingDraft(parent, replacement).center == HostSite(0, (-2, 0, 0))
+    # Copying the original is not replacing it; its metadata remains attached.
+    assert EmbeddingDraft(parent, original.copy()).center == HostSite(0, (1, 0, 0))
+
+
 def test_symmetry_preview_can_modify_real_host_sites():
     parent = host()
     draft = EmbeddingDraft(parent)
@@ -145,6 +207,18 @@ def test_snapshot_restores_embedded_occupations_positions_and_host_reference():
     assert restored.sites[0].embedding.cell_index == (1, 0, 0)
     np.testing.assert_allclose(restored.positions, original.positions)
     assert detect_structure_kind(restored) == "0d"
+
+
+def test_snapshot_retains_gui_cluster_centre():
+    parent = host()
+    draft = EmbeddingDraft(parent)
+    draft.include([draft.center])
+    cluster = draft.to_atoms()
+    selected = HostSite(0, (1, 0, 0))
+    set_cluster_center(cluster, selected)
+    recovered = StructureSnapshot.capture(cluster).to_atoms()
+    assert recovered.info[GUI_CLUSTER_CENTER] == (0, 1, 0, 0, 0, 0)
+    assert EmbeddingDraft(parent, recovered).center == selected
 
 
 def test_dialog_builds_cluster_and_is_cancel_safe():
@@ -352,7 +426,7 @@ def test_hostless_clupot_loads_read_only_without_save_prompt(monkeypatch, tmp_pa
     from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
     from ase2sprkkr_gui.gui.flows import files as file_flows
     from ase2sprkkr_gui.gui.workflow.model import (
-        CreateHostPotential, LoadHostPotential, WorkflowSection,
+        AttachHostPotential, CreateHostPotential, LoadHostPotential, WorkflowSection,
     )
     from ase2sprkkr_gui.gui.workflow.planner import WorkflowPlanner
 
@@ -388,7 +462,7 @@ def test_hostless_clupot_loads_read_only_without_save_prompt(monkeypatch, tmp_pa
     assert not controller.has_unsaved_structure
     plan = WorkflowPlanner().for_workspace(controller)
     assert tuple(a.command for a in plan.group(WorkflowSection.CREATE).actions) == (
-        LoadHostPotential(), CreateHostPotential(),
+        AttachHostPotential(), LoadHostPotential(), CreateHostPotential(),
     )
     assert "read-only" in plan.subtitle.lower()
 
@@ -441,7 +515,7 @@ def test_attaching_host_to_read_only_clupot_enables_editing(monkeypatch, tmp_pat
         controller, recent, cluster_path, None,
     )
     assert controller.unresolved_cluster is not None
-    assert file_flows.load_host_potential(controller, recent, None)
+    assert file_flows.attach_host_potential(controller, recent, None)
     assert controller.unresolved_cluster is None
     assert controller.unresolved_cluster_path is None
     assert controller.atoms is embedded
@@ -511,7 +585,7 @@ def test_cancelling_host_attachment_preserves_read_only_clupot(
     recent = Recent()
     assert file_flows.load_embedded_cluster(controller, recent, path, None)
     potential = controller.unresolved_cluster
-    assert not file_flows.load_host_potential(controller, recent, None)
+    assert not file_flows.attach_host_potential(controller, recent, None)
     assert controller.unresolved_cluster is potential
     assert controller.atoms is None
     assert not controller.has_unsaved_structure
@@ -1335,14 +1409,31 @@ def test_cell_site_and_editing_columns_keep_actions_below_site_table():
     assert columns[1].mapTo(dialog, QPoint()).x() < columns[2].mapTo(dialog, QPoint()).x()
     expansion = dialog.add_radius_button.parentWidget()
     assert expansion.parentWidget() is details_panel
-    assert expansion.geometry().top() >= details_splitter.geometry().bottom()
+    assert expansion.geometry().bottom() <= details_splitter.geometry().top()
+    assert expansion.title() == ""
+    assert dialog.centre_label.parentWidget() is expansion
+    assert not dialog.centre_label.wordWrap()
+    assert dialog.centre_label.text().startswith("<b>Cluster centre:</b> Host site")
+    assert dialog.centre_button.parentWidget() is columns[1]
+    site_header = columns[1].layout().itemAt(0).layout()
+    assert site_header.itemAt(0).widget() is dialog.cell_label
+    assert site_header.itemAt(site_header.count() - 1).widget() is dialog.centre_button
+    assert dialog.centre_button.text() == "Use selected site as cluster centre"
+    assert dialog.add_radius_button.text() == "Include within radius"
+    assert dialog.add_shells_button.text() == "Include shells"
     assert dialog.symmetric.parentWidget() is columns[0]
     assert dialog.displacement_group.parentWidget() is columns[2]
-    for button in (dialog.include_button, dialog.exclude_button, dialog.centre_button):
+    for button in (dialog.include_button, dialog.exclude_button):
         assert button.parentWidget() is columns[1]
         assert button.mapTo(dialog, QPoint()).y() >= dialog.sites.mapTo(
             dialog, QPoint(0, dialog.sites.height())
         ).y()
+    assert dialog.centre_button.mapTo(dialog, QPoint()).y() < dialog.sites.mapTo(
+        dialog, QPoint()
+    ).y()
+    assert dialog.centre_button.mapTo(dialog, QPoint()).x() > dialog.cell_label.mapTo(
+        dialog, QPoint()
+    ).x()
 
 
 def test_embedding_footer_equal_buttons_and_compact_scope_labels():
@@ -1358,6 +1449,8 @@ def test_embedding_footer_equal_buttons_and_compact_scope_labels():
         dialog.buttons.button(QDialogButtonBox.StandardButton.Cancel),
     )
     assert len({button.width() for button in buttons}) == 1
+    assert dialog.hint.text().startswith("Select a repeated host cell")
+    assert dialog.layout().itemAt(0).widget() is not dialog.hint
     assert [dialog.global_scope.itemText(i) for i in range(2)] == [
         "Whole structure", "Current layer",
     ]
@@ -1397,7 +1490,10 @@ def test_embedding_symmetry_colors_and_actions_follow_same_checkbox():
         other for other in dialog._highlighted
         if other != site and other.cell_index in dialog.cells._cells
     )
+    assert dialog.symmetric.isChecked()
     assert dialog._site_style(site)[2] == SELECTED_COLOR
+    assert dialog._site_style(related)[2] == SYMMETRY_APPLY_COLOR
+    dialog.symmetric.setChecked(False)
     assert dialog._site_style(related)[2] == SYMMETRY_PREVIEW_COLOR
 
     def map_edge(cell):
@@ -1604,6 +1700,76 @@ def test_cell_map_stays_at_the_origin_after_selecting_another_cell():
     assert dialog._selected_cell == (1, 1, 0)
     assert set(dialog.cells._cells) == before
     assert (0, 0, 0) in before
+
+
+def test_cell_map_keeps_zoom_when_site_table_selection_is_cleared():
+    dialog = BuildEmbeddingDialog(host())
+    view = dialog.cells
+    view.canvas.draw()
+    polygons = view._polygons.copy()
+    view.axes.set_xlim(-0.8, 1.4)
+    view.axes.set_ylim(-1.5, 1.0)
+    view.canvas.draw()
+    expected = view.axes.get_xlim(), view.axes.get_ylim()
+
+    # Empty-space clicks in the site table clear the site highlight, not
+    # the cell navigation geometry or the user's pan/zoom.
+    assert dialog._selected_site is not None
+    dialog.sites.clearSelection()
+    assert dialog._selected_site is None
+    view.canvas.draw()
+    assert (view.axes.get_xlim(), view.axes.get_ylim()) == expected
+    np.testing.assert_array_equal(view._polygons, polygons)
+
+    dialog.sites.selectRow(0)
+    view.canvas.draw()
+    assert (view.axes.get_xlim(), view.axes.get_ylim()) == expected
+    dialog.symmetric.setChecked(not dialog.symmetric.isChecked())
+    view.canvas.draw()
+    assert (view.axes.get_xlim(), view.axes.get_ylim()) == expected
+
+    # Changing the actual cell grid is allowed to fit the new geometry.
+    dialog.cell_rings.stepUp()
+    view.canvas.draw()
+    assert (view.axes.get_xlim(), view.axes.get_ylim()) != expected
+
+
+def test_cell_map_draws_symmetric_outlines_above_adjacent_cells():
+    from matplotlib.colors import to_rgba
+    from ase2sprkkr_gui.gui.widgets.structures.host_cell_map import (
+        HostCellMap, SELECTED_COLOR, SYMMETRY_PREVIEW_COLOR,
+    )
+
+    view = HostCellMap()
+    cells = [(-1, 0), (0, 0), (1, 0)]
+    view.set_cells(
+        cells, cell=np.diag([2.0, 2.0, 2.0]), origin=np.zeros(3),
+        axes=(0, 1), projection=np.eye(3)[:, :2],
+        axis_labels=("x", "y"), selected=(0, 0), counts={},
+        modified=set(), equivalents={(-1, 0), (1, 0)},
+    )
+    view.canvas.draw()
+
+    # The base collection contains all fills and ordinary borders. Each
+    # highlight is drawn after it; the selected outline must be last.
+    base = view.axes.collections[0]
+    highlights = list(view.axes.patches)
+    assert len(highlights) == 3
+    assert all(patch.get_zorder() > base.get_zorder() for patch in highlights)
+    for cell_index, outline in zip(((-1, 0), (1, 0)), highlights[:-1]):
+        np.testing.assert_allclose(
+            outline.get_xy()[:4], view._polygons[view._cells.index(cell_index)]
+        )
+        assert outline.get_edgecolor() == to_rgba(SYMMETRY_PREVIEW_COLOR)
+        assert outline.get_linestyle() != "-"
+    selected_outline = highlights[-1]
+    np.testing.assert_allclose(
+        selected_outline.get_xy()[:4], view._polygons[view._cells.index((0, 0))]
+    )
+    assert selected_outline.get_edgecolor() == to_rgba(SELECTED_COLOR)
+    assert selected_outline.get_zorder() > max(
+        patch.get_zorder() for patch in highlights[:-1]
+    )
 
 
 def test_whole_global_preview_includes_host_even_before_any_cluster_site():
