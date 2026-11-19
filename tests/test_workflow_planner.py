@@ -74,6 +74,7 @@ class Workspace:
 class RecentSnapshot:
     structures: tuple[str, ...] = ()
     outputs: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
     last_kind: str | None = None
 
     def paths(self, kind):
@@ -81,6 +82,8 @@ class RecentSnapshot:
             return self.structures
         if kind == "output":
             return self.outputs
+        if kind == "input":
+            return self.inputs
         return ()
 
 
@@ -116,6 +119,7 @@ def test_initial_plan_uses_typed_commands_and_planned_recent_menu():
     assert tuple(group.section for group in plan.groups) == (
         WorkflowSection.CREATE,
         WorkflowSection.LOAD,
+        WorkflowSection.CUSTOM,
     )
     assert _commands(plan, WorkflowSection.CREATE) == (
         CreateStructure(CreateStructureKind.THREE_D),
@@ -143,12 +147,14 @@ def test_initial_plan_uses_typed_commands_and_planned_recent_menu():
     assert continue_action.tooltip == "/tmp/scf.out"
     assert tuple(group.title for group in continue_action.menu) == (
         "Structures",
+        "Inputs",
         "Outputs",
     )
     assert tuple(item.command.path for item in continue_action.menu[0].items) == (
         "/tmp/Fe.cif",
     )
-    assert tuple(item.command.path for item in continue_action.menu[1].items) == (
+    assert continue_action.menu[1].items == ()
+    assert tuple(item.command.path for item in continue_action.menu[2].items) == (
         "/tmp/scf.out",
         "/tmp/older.out",
     )
@@ -170,6 +176,7 @@ def test_initial_recent_menu_keeps_empty_kind_visible():
     assert recent_action.menu[0].items
     assert recent_action.menu[1].items == ()
     assert recent_action.menu[1].empty_text == "(No recent files)"
+    assert recent_action.menu[2].empty_text == "(No recent files)"
 
 
 def test_current_structure_plan_has_canonical_group_order_without_output_loader():
@@ -179,6 +186,7 @@ def test_current_structure_plan_has_canonical_group_order_without_output_loader(
 
     assert tuple(group.section for group in plan.groups) == (
         WorkflowSection.CALCULATE,
+        WorkflowSection.CUSTOM,
         WorkflowSection.VIEW,
         WorkflowSection.CREATE,
         WorkflowSection.OTHER,
@@ -251,8 +259,9 @@ def test_continue_recent_is_semantic_and_validates_kind():
     command = ContinueRecent("structure", "/tmp/Fe.cif")
     assert command.kind == "structure"
     assert command.path == "/tmp/Fe.cif"
+    assert ContinueRecent("input", "/tmp/input.inp").kind == "input"
     with pytest.raises(ValueError, match="continuation kind"):
-        ContinueRecent("input", "/tmp/input.inp")  # type: ignore[arg-type]
+        ContinueRecent("invalid", "/tmp/bad")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -435,12 +444,12 @@ def test_cluster_task_filter_requires_explicit_task_support(monkeypatch):
     from ase2sprkkr_gui.gui.workflow import planner as planning
 
     fake_registry = {
-        "SCF": SimpleNamespace(executable="kkrscf", supports_embedded_cluster=True),
-        "DOS": SimpleNamespace(executable="kkrgen", supports_embedded_cluster=True),
-        "XAS": SimpleNamespace(executable="kkrgen", supports_embedded_cluster=False),
-        "ARPES": SimpleNamespace(executable="kkrspec", supports_embedded_cluster=False),
-        "BSFEK": SimpleNamespace(executable="kkrgen", supports_embedded_cluster=False),
-        "JXC": SimpleNamespace(executable="kkrgen", supports_embedded_cluster=False),
+        "SCF": SimpleNamespace(executable="kkrscf", supports={"3d", "2d", "embedded"}),
+        "DOS": SimpleNamespace(executable="kkrgen", supports={"3d", "2d", "embedded"}),
+        "XAS": SimpleNamespace(executable="kkrgen", supports={"3d", "2d"}),
+        "ARPES": SimpleNamespace(executable="kkrspec", supports={"3d", "2d"}),
+        "BSFEK": SimpleNamespace(executable="kkrgen", supports={"3d", "2d"}),
+        "JXC": SimpleNamespace(executable="kkrgen", supports={"3d", "2d"}),
     }
     monkeypatch.setattr(planning.InputParameters, "task_registry", fake_registry)
     for stage, expected in ((WorkflowStage.SCF, ("scf",)),
