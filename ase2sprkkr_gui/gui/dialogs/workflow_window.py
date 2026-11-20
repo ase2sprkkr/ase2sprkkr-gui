@@ -100,8 +100,9 @@ class WorkflowWindow(QMainWindow):
         self.project_repository = project_repository
         self._workflow_planner = WorkflowPlanner(settings=settings)
         self.controller.structureChanged.connect(self._on_structure_changed)
-        self.controller.resultChanged.connect(lambda _result: self._refresh())
-        self.recent_history.changed.connect(self._refresh)
+        # Results have their own presenter; they do not change workflow
+        # availability unless the controller also emits structureChanged.
+        self.recent_history.changed.connect(self._refresh_recent_history)
         self._build_ui()
         self._refresh()
 
@@ -328,6 +329,12 @@ class WorkflowWindow(QMainWindow):
         self._structure_actions.set_uniform_card_height(height)
         self._actions.set_uniform_card_height(height)
 
+    def _refresh_recent_history(self) -> None:
+        # Recent files affect only the empty start screen, not a loaded
+        # structure or a hostless CLUPOT awaiting its host.
+        if self.controller.atoms is None and self.controller.unresolved_cluster_path is None:
+            self._refresh()
+
     def _refresh(self) -> None:
         plan = self._workflow_planner.for_workspace(
             self.controller,
@@ -520,9 +527,6 @@ class WorkflowWindow(QMainWindow):
             file_flows.continue_recent(
                 self.controller, self.recent_history, kind, file_path, self,
             )
-        if self.controller.atoms is None:
-            self._refresh()
-
     def _build_2d(self, _checked: bool = False, *, surface_mode: bool = False) -> None:
         structure_flows.build_2d_structure(
             self.controller,
