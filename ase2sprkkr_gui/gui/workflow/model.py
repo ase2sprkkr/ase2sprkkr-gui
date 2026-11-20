@@ -72,6 +72,11 @@ class RunTask:
 
 
 @dataclass(frozen=True)
+class ReconvergeScf:
+    """Start a new SCF cycle from the current converged potential."""
+
+
+@dataclass(frozen=True)
 class CustomTask:
     """Open the native task picker for standalone input or calculation."""
 
@@ -96,6 +101,11 @@ class CreateStructure:
 @dataclass(frozen=True)
 class Build2D:
     kind: Build2DKind
+
+
+@dataclass(frozen=True)
+class ExplainEmbedding:
+    """Explain which periodic host is needed before creating a cluster."""
 
 
 @dataclass(frozen=True)
@@ -163,12 +173,14 @@ class StartOver:
 
 WorkflowCommand = Union[
     RunTask,
+    ReconvergeScf,
     CustomTask,
     ConvergeHostScf,
     UpdateEmptySpheres,
     CreateStructure,
     Build2D,
     BuildEmbedding,
+    ExplainEmbedding,
     Load,
     ContinueRecent,
     VisualizeStructure,

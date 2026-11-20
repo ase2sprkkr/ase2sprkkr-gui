@@ -51,6 +51,7 @@ from ase2sprkkr_gui.gui.workflow.model import (
     Build2D,
     Build2DKind,
     BuildEmbedding,
+    ExplainEmbedding,
     ConvergeHostScf,
     ContinueRecent,
     CreateStructure,
@@ -58,6 +59,7 @@ from ase2sprkkr_gui.gui.workflow.model import (
     Load,
     LoadKind,
     RunTask,
+    ReconvergeScf,
     CustomTask,
     StartOver,
     UpdateEmptySpheres,
@@ -96,7 +98,7 @@ class WorkflowWindow(QMainWindow):
         self.settings = settings
         self._track_launch_monitor = track_launch_monitor
         self.project_repository = project_repository
-        self._workflow_planner = WorkflowPlanner()
+        self._workflow_planner = WorkflowPlanner(settings=settings)
         self.controller.structureChanged.connect(self._on_structure_changed)
         self.controller.resultChanged.connect(lambda _result: self._refresh())
         self.recent_history.changed.connect(self._refresh)
@@ -364,6 +366,9 @@ class WorkflowWindow(QMainWindow):
         if isinstance(command, RunTask):
             self._prepare_task(command.backend_task)
             return
+        if isinstance(command, ReconvergeScf):
+            self._prepare_task("scf", restart_scf=True)
+            return
         if isinstance(command, CustomTask):
             self._custom_task()
             return
@@ -387,6 +392,9 @@ class WorkflowWindow(QMainWindow):
                 CreateStructureKind.SURFACE: self._create_surface,
                 CreateStructureKind.TWO_D: self._create_transition,
             }[command.kind]()
+            return
+        if isinstance(command, ExplainEmbedding):
+            self._explain_embedded_cluster()
             return
         if isinstance(command, BuildEmbedding):
             structure_flows.build_embedding_structure(self.controller, self)
@@ -441,6 +449,28 @@ class WorkflowWindow(QMainWindow):
             self._start_over()
             return
         raise TypeError(f"Unsupported workflow command {type(command).__name__}.")
+
+    def _explain_embedded_cluster(self) -> None:
+        answer = QMessageBox.question(
+            self, "Creating an Embedded Cluster",
+            "An embedded cluster needs a periodic host. First create or load "
+            "a bulk (3D) or layered (2D) structure; then choose "
+            "'Build Embedded Cluster' from the structure actions.\n\n"
+            "Show this introductory action again?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer == QMessageBox.StandardButton.No:
+            self.settings.show_embedded_cluster_hint = False
+            if self.settings.save():
+                self._refresh()
+            else:
+                self.settings.show_embedded_cluster_hint = True
+                QMessageBox.warning(
+                    self, "Cannot Save Settings",
+                    "Could not save the preference; the introductory action "
+                    "will remain visible.",
+                )
 
     def _on_structure_changed(self, _atoms: Any) -> None:
         self._refresh()
@@ -501,13 +531,29 @@ class WorkflowWindow(QMainWindow):
             surface_mode=surface_mode,
         )
 
-    def _prepare_task(self, task: str) -> None:
+    def _prepare_task(self, task: str, *, restart_scf: bool = False) -> None:
+        from ase2sprkkr_gui.gui.input_parameters.tasks import is_guided_task
+        if not is_guided_task(task):
+            from ase2sprkkr import InputParameters
+            from ase2sprkkr_gui.gui.input_parameters.dataset import apply_default_dataset
+
+            parameters = InputParameters.for_task(task)
+            apply_default_dataset(
+                parameters, self.settings.dataset_default_mode, self.controller.atoms,
+            )
+            custom_flow.edit_custom_parameters(
+                self.controller, self.recent_history, self, parameters,
+                track_launch_monitor=self._track_launch_monitor,
+                project_repository=self.project_repository,
+            )
+            return
         calculation_flow.configure_and_run_task(
             self.controller,
             self.recent_history,
             self,
             task,
             dataset_default_mode=self.settings.dataset_default_mode,
+            restart_scf=restart_scf,
             track_launch_monitor=self._track_launch_monitor,
             project_repository=self.project_repository,
         )
@@ -537,8 +583,12 @@ class WorkflowWindow(QMainWindow):
     def _save_structure(self) -> None:
         file_flows.save_structure(self.controller, self.recent_history, self)
 
-    def _open_settings(self) -> None:
-        if edit_settings(self.settings, self):
+    def _open_settings(self, *, preferred_tasks: bool = False) -> None:
+        accepted = (
+            edit_settings(self.settings, self, initial_tab="Preferred tasks")
+            if preferred_tasks else edit_settings(self.settings, self)
+        )
+        if accepted:
             self._refresh()
 
     def _custom_task(self) -> None:
