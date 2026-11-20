@@ -15,6 +15,7 @@ from ase2sprkkr_gui.gui.input_parameters.tasks import (
 )
 from ase2sprkkr_gui.gui.workflow.model import (
     ActionIcon,
+    ActionMenuItem,
     AvailableAction,
     AvailableActionGroup,
     Build2D,
@@ -22,6 +23,8 @@ from ase2sprkkr_gui.gui.workflow.model import (
     BuildEmbedding,
     ExplainEmbedding,
     ContinueRecent,
+    LoadAllRecentResults,
+    RepeatRecentInput,
     CreateStructure,
     CreateStructureKind,
     EditStructure,
@@ -152,16 +155,18 @@ def test_initial_plan_uses_typed_commands_and_planned_recent_menu():
     assert continue_action.tooltip == "/tmp/scf.out"
     assert tuple(group.title for group in continue_action.menu) == (
         "Structures",
-        "Inputs",
-        "Outputs",
+        "Results",
     )
     assert tuple(item.command.path for item in continue_action.menu[0].items) == (
         "/tmp/Fe.cif",
     )
-    assert continue_action.menu[1].items == ()
-    assert tuple(item.command.path for item in continue_action.menu[2].items) == (
+    assert tuple(item.command.path for item in continue_action.menu[1].items) == (
         "/tmp/scf.out",
         "/tmp/older.out",
+    )
+    assert continue_action.menu[0].footer is None
+    assert continue_action.menu[1].footer == ActionMenuItem(
+        LoadAllRecentResults(), "Load all results",
     )
     assert all(
         item.tooltip == item.command.path
@@ -181,7 +186,32 @@ def test_initial_recent_menu_keeps_empty_kind_visible():
     assert recent_action.menu[0].items
     assert recent_action.menu[1].items == ()
     assert recent_action.menu[1].empty_text == "(No recent files)"
-    assert recent_action.menu[2].empty_text == "(No recent files)"
+    assert recent_action.menu[1].footer is None
+
+
+def test_recent_input_is_repeated_from_custom_not_continue():
+    plan = WorkflowPlanner().initial_plan(RecentSnapshot(
+        inputs=("/tmp/first.inp", "/tmp/second.inp"),
+        outputs=("/tmp/result.out",),
+        last_kind="input",
+    ))
+    load = plan.group(WorkflowSection.LOAD)
+    assert load is not None
+    assert isinstance(load.actions[-1].command, ContinueRecent)
+    assert load.actions[-1].command.kind == "output"
+    assert [group.title for group in load.actions[-1].menu] == [
+        "Structures", "Results",
+    ]
+
+    custom = plan.group(WorkflowSection.CUSTOM)
+    assert custom is not None
+    repeat = custom.actions[1]
+    assert repeat.title == "Repeat calculation"
+    assert repeat.command == RepeatRecentInput("/tmp/first.inp")
+    assert [item.command for item in repeat.menu[0].items] == [
+        RepeatRecentInput("/tmp/first.inp"),
+        RepeatRecentInput("/tmp/second.inp"),
+    ]
 
 
 def test_current_structure_plan_has_canonical_group_order_without_output_loader():
@@ -291,7 +321,9 @@ def test_continue_recent_is_semantic_and_validates_kind():
     command = ContinueRecent("structure", "/tmp/Fe.cif")
     assert command.kind == "structure"
     assert command.path == "/tmp/Fe.cif"
-    assert ContinueRecent("input", "/tmp/input.inp").kind == "input"
+    with pytest.raises(ValueError, match="continuation kind"):
+        ContinueRecent("input", "/tmp/input.inp")  # type: ignore[arg-type]
+    assert RepeatRecentInput("/tmp/input.inp").path == "/tmp/input.inp"
     with pytest.raises(ValueError, match="continuation kind"):
         ContinueRecent("invalid", "/tmp/bad")  # type: ignore[arg-type]
 
@@ -526,3 +558,19 @@ def test_default_bsf_is_one_action_for_both_native_modes():
         action.command in (RunTask("bsfek"), RunTask("bsfkk"))
         for action in calculate.actions
     )
+
+
+
+def test_repeat_calculation_is_always_present_for_loaded_and_empty_workspaces():
+    planner = WorkflowPlanner()
+    empty = planner.initial_plan()
+    repeat = empty.group(WorkflowSection.CUSTOM).actions[1]
+    assert repeat.command == RepeatRecentInput(None)
+    assert repeat.menu[0].items == ()
+    assert repeat.menu[0].empty_text == "(No recent inputs)"
+
+    history = RecentSnapshot(inputs=("/tmp/Fe_scf.inp",))
+    loaded = planner.for_workspace(Workspace(atoms=FormulaAtoms()), recent=history)
+    repeat = loaded.group(WorkflowSection.CUSTOM).actions[1]
+    assert repeat.command == RepeatRecentInput("/tmp/Fe_scf.inp")
+    assert repeat.menu[0].items[0].command == repeat.command

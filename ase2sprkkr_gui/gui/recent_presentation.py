@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Iterable, Literal, Protocol
 
 RecentFileKind = Literal["structure", "input", "output"]
-RecentLaunchKind = Literal["structure", "input", "output"]
+RecentLaunchKind = Literal["structure", "output"]
 RECENT_MENU_EMPTY_TEXT = "(No recent files)"
 
 
@@ -21,14 +22,14 @@ class RecentHistorySnapshot(Protocol):
 
 @dataclass(frozen=True)
 class RecentLaunch:
-    """One recent structure, input or output that may be continued."""
+    """One recent structure or result that may be continued."""
 
     kind: RecentLaunchKind
     path: str
 
     def __post_init__(self) -> None:
-        if self.kind not in {"structure", "input", "output"}:
-            raise ValueError("Recent launch kind must be 'structure', 'input' or 'output'.")
+        if self.kind not in {"structure", "output"}:
+            raise ValueError("Recent launch kind must be 'structure' or 'output'.")
 
     @property
     def title(self) -> str:
@@ -46,7 +47,7 @@ class RecentMenuItem:
 
 @dataclass(frozen=True)
 class RecentLaunchGroup:
-    """One named group in the shared Continue-recent menu."""
+    """One directly selectable kind of recent continuation."""
 
     title: str
     kind: RecentLaunchKind
@@ -64,9 +65,11 @@ class RecentLaunchPresentation:
 
 def recent_path_label(path: str | Path, base: str | Path | None = None) -> str:
     """Prefer a short descendant path; never display ``..``-based relatives."""
-    absolute = Path(path).expanduser().resolve()
+    # Recent paths are canonicalized at storage time. Formatting a menu
+    # must not access the filesystem (resolve() can stall on network mounts).
+    absolute = Path(os.path.abspath(Path(path).expanduser()))
     absolute_text = str(absolute)
-    base_path = Path.cwd() if base is None else Path(base).expanduser().resolve()
+    base_path = Path(os.path.abspath(Path.cwd() if base is None else Path(base).expanduser()))
     try:
         relative = absolute.relative_to(base_path)
     except ValueError:
@@ -94,8 +97,7 @@ def recent_menu_items(
 def _preferred_recent_launch(snapshot: RecentHistorySnapshot) -> RecentLaunch | None:
     structures = snapshot.paths("structure")
     outputs = snapshot.paths("output")
-    inputs = snapshot.paths("input")
-    if not structures and not outputs and not inputs:
+    if not structures and not outputs:
         return None
 
     last_kind = snapshot.last_kind
@@ -103,13 +105,9 @@ def _preferred_recent_launch(snapshot: RecentHistorySnapshot) -> RecentLaunch | 
         return RecentLaunch("structure", structures[0])
     if last_kind == "output" and outputs:
         return RecentLaunch("output", outputs[0])
-    if last_kind == "input" and inputs:
-        return RecentLaunch("input", inputs[0])
     if outputs:
         return RecentLaunch("output", outputs[0])
-    if structures:
-        return RecentLaunch("structure", structures[0])
-    return RecentLaunch("input", inputs[0])
+    return RecentLaunch("structure", structures[0])
 
 
 def recent_launch_presentation(
@@ -125,12 +123,7 @@ def recent_launch_presentation(
             recent_menu_items(snapshot.paths("structure"), base=base),
         ),
         RecentLaunchGroup(
-            "Inputs",
-            "input",
-            recent_menu_items(snapshot.paths("input"), base=base),
-        ),
-        RecentLaunchGroup(
-            "Outputs",
+            "Results",
             "output",
             recent_menu_items(snapshot.paths("output"), base=base),
         ),
