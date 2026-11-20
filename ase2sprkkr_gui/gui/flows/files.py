@@ -23,7 +23,7 @@ from ase2sprkkr_gui.gui.application.result_loading import (
     load_result_file,
     load_companion_scf_result,
 )
-from ase2sprkkr_gui.gui.application.workspace_controller import ResultAdoption, WorkspaceController
+from ase2sprkkr_gui.gui.application.workspace_controller import DocumentChange, ResultAdoption, WorkspaceController
 from ase2sprkkr_gui.gui.flows.input_parameters import save_input_parameters_to_path
 from ase2sprkkr_gui.gui.flows.structure_candidates import (
     load_structure_candidate,
@@ -101,24 +101,29 @@ def load_structure(
     except OSError as exc:
         QMessageBox.critical(parent, "Load Error", str(exc))
         return False
-    candidate = load_structure_candidate(path, parent, reader=_read_structure_file)
+    change = None
+
+    def apply_loaded_structure(candidate):
+        nonlocal change
+        change = controller.replace_structure(
+            candidate.atoms,
+            potential_path=str(path) if path.suffix.lower() in _POTENTIAL_SUFFIXES else None,
+            directory=str(path.parent),
+            expected_structure_generation=structure_generation,
+            expected_directory_generation=directory_generation,
+        )
+        if change is DocumentChange.APPLIED:
+            controller.mark_structure_saved(controller.structure_generation)
+            recent_files.remember("structure", file_path)
+
+    candidate = load_structure_candidate(
+        path, parent, reader=_read_structure_file, on_loaded=apply_loaded_structure,
+    )
     if candidate is None:
         return False
-    atoms = candidate.atoms
-
-    potential_path = str(path) if path.suffix.lower() in _POTENTIAL_SUFFIXES else None
-    change = controller.replace_structure(
-        atoms,
-        potential_path=potential_path,
-        directory=str(path.parent),
-        expected_structure_generation=structure_generation,
-        expected_directory_generation=directory_generation,
-    )
     if not document_change_applied(parent, change):
         return False
-    controller.mark_structure_saved(controller.structure_generation)
-    warn_if_structure_kind_is_unknown(atoms, parent)
-    recent_files.remember("structure", file_path)
+    warn_if_structure_kind_is_unknown(candidate.atoms, parent)
     return True
 
 
@@ -275,12 +280,26 @@ def load_input_parameters(
     input_generation = controller.input_parameters_generation
     directory_generation = controller.directory_generation
     path = Path(file_path).resolve()
+    def apply_loaded_parameters(parameters):
+        change = controller.replace_input_parameters(
+            parameters,
+            directory=str(path.parent),
+            expected_input_parameters_generation=input_generation,
+            expected_directory_generation=directory_generation,
+        )
+        if change is DocumentChange.APPLIED:
+            controller.mark_input_parameters_saved(controller.input_parameters_generation)
+            # RecentFiles.changed rebuilds workflow actions synchronously.
+            recent_files.remember("input", path)
+        return change
+
     try:
-        parameters = run_modal_task(
+        change = run_modal_task(
             parent,
             lambda: InputParameters.from_file(path),
             title="Loading Input",
-            label="Reading input parameters…",
+            label="Loading input parameters…",
+            on_success=apply_loaded_parameters,
         )
     except Exception as exc:  # noqa: BLE001 - parser errors are presented
         QMessageBox.critical(
@@ -290,17 +309,7 @@ def load_input_parameters(
         )
         return False
 
-    change = controller.replace_input_parameters(
-        parameters,
-        directory=str(path.parent),
-        expected_input_parameters_generation=input_generation,
-        expected_directory_generation=directory_generation,
-    )
-    if not document_change_applied(parent, change):
-        return False
-    controller.mark_input_parameters_saved(controller.input_parameters_generation)
-    recent_files.remember("input", file_path)
-    return True
+    return document_change_applied(parent, change)
 
 
 def choose_and_load_output(
