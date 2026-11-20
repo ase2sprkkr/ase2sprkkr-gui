@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 from ase.data import atomic_numbers
@@ -17,6 +17,11 @@ from ase2sprkkr import Potential, SPRKKRAtoms
 
 from ase2sprkkr_gui.ase.copy import copy_for_edit
 from ase2sprkkr.sprkkr.embedding import embedding_data, host_atoms, host_dimension
+from ase2sprkkr.sprkkr.embedding_edits import (
+    EmbeddedSiteParameters,
+    embedded_edit_discards_radial_data,
+    rebuild_embedded_cluster,
+)
 from ase2sprkkr.sprkkr.embedding_geometry import (
     EmbeddingSymmetry,
     HostSite,
@@ -24,20 +29,6 @@ from ase2sprkkr.sprkkr.embedding_geometry import (
     embedding_sites_within_radius,
     embedding_sites_within_shells,
 )
-
-
-@dataclass(eq=False)
-class EmbeddedSiteDraft:
-    occupation: dict[str, float]
-    displacement: np.ndarray = field(default_factory=lambda: np.zeros(3))
-    magnetisation: np.ndarray = field(default_factory=lambda: np.zeros(2))
-
-    def __eq__(self, other):
-        if not isinstance(other, EmbeddedSiteDraft):
-            return NotImplemented
-        return (self.occupation == other.occupation
-                and np.array_equal(self.displacement, other.displacement)
-                and np.array_equal(self.magnetisation, other.magnetisation))
 
 
 # GUI metadata travels with one embedded Atoms object, not with its host or
@@ -50,7 +41,7 @@ class EmbeddingDraftState:
     """Detached editable state; contains no host or original radial data."""
 
     center: HostSite
-    entries: dict[HostSite, EmbeddedSiteDraft]
+    entries: dict[HostSite, EmbeddedSiteParameters]
 
 
 def cluster_center(host, cluster: SPRKKRAtoms) -> HostSite:
@@ -260,9 +251,9 @@ class EmbeddingDraft:
         if not allowed:
             raise ValueError("The host has no sites available for embedding")
         self.allowed = frozenset(allowed)
-        self.entries: dict[HostSite, EmbeddedSiteDraft] = {}
+        self.entries: dict[HostSite, EmbeddedSiteParameters] = {}
         self.original_cluster = cluster
-        self._original_entries: dict[HostSite, EmbeddedSiteDraft] = {}
+        self._original_entries: dict[HostSite, EmbeddedSiteParameters] = {}
         self.center = HostSite(allowed[0], (0,) * self.dimension)
         if cluster is not None:
             if cluster.embedding_host is not host:
@@ -271,7 +262,7 @@ class EmbeddingDraft:
                 host_site = HostSite(int(row[0]), tuple(int(v) for v in row[1:])).canonical(host)
                 if host_site.original_site not in self.allowed or host_site in self.entries:
                     raise ValueError("Invalid or duplicate embedded host site")
-                self.entries[host_site] = EmbeddedSiteDraft(
+                self.entries[host_site] = EmbeddedSiteParameters(
                     occupation=dict(site.occupation.to_dict(True)),
                     displacement=np.asarray(site.embedding.displacement, dtype=float).copy(),
                     magnetisation=np.asarray(site.magnetisation, dtype=float).copy(),
@@ -338,15 +329,9 @@ class EmbeddingDraft:
         return np.asarray(value, dtype=float) @ self._to_source
 
     def would_discard_radial_data(self) -> bool:
-        """A centre-only GUI edit cannot invalidate native radial results."""
-        if self.original_cluster is None or self._physical_data_unchanged():
-            return False
-        return any(
-            atom_type.potential is not None
-            or atom_type.charge is not None
-            or atom_type.moments is not None
-            for site in self.original_cluster.sites
-            for atom_type in site.occupation
+        """Ask whether a physical edit would lose native restart data."""
+        return not self._physical_data_unchanged() and embedded_edit_discards_radial_data(
+            self.original_cluster, self.entries
         )
 
     def canonical(self, site: HostSite) -> HostSite:
@@ -388,10 +373,10 @@ class EmbeddingDraft:
             return self.equivalents(sites)
         return tuple(sorted({self.canonical(site) for site in sites}))
 
-    def _entry(self, site: HostSite) -> EmbeddedSiteDraft:
+    def _entry(self, site: HostSite) -> EmbeddedSiteParameters:
         site = self.canonical(site)
         if site not in self.entries:
-            self.entries[site] = EmbeddedSiteDraft(occupation=site.occupation(self.geometry_host))
+            self.entries[site] = EmbeddedSiteParameters(occupation=site.occupation(self.geometry_host))
         return self.entries[site]
 
     def include(self, sites) -> int:
@@ -461,34 +446,23 @@ class EmbeddingDraft:
     def add_shells(self, shells: int) -> int:
         return self.include(self.sites_within_shells(shells))
 
-    def to_atoms(self, *, allow_radial_reset=False) -> SPRKKRAtoms:
-        """Build independent atoms without silently losing radial results.
+    def to_atoms(self, *, allow_radial_reset=False, shallow=False) -> SPRKKRAtoms:
+        """Materialize the edited cluster without silently losing radial results.
 
         Existing radial data can only be reset after explicit caller approval.
         An unchanged cluster is returned as is, including its native potential.
         """
-        if self.would_discard_radial_data() and not allow_radial_reset:
-            raise ValueError(
-                "Editing this cluster would discard existing radial data. "
-                "Pass allow_radial_reset=True only after explicit confirmation."
-            )
         if self.is_unchanged():
             return self.original_cluster
-        if not self.entries:
-            raise ValueError("The cluster must contain at least one site")
         if self._physical_data_unchanged():
             # Only the GUI centre changed: retain all native radial/SCF data
             # and leave the source atoms untouched until outer Apply.
-            atoms = copy_for_edit(self.original_cluster)
+            atoms = self.original_cluster.copy(shallow=shallow)
         else:
-            atoms = SPRKKRAtoms.from_embedding(
-                self.host,
-                [(site.original_site, site.cell_index, entry.occupation)
-                 for site, entry in sorted(self.entries.items())],
+            atoms = rebuild_embedded_cluster(
+                self.host, self.entries, original=self.original_cluster,
+                allow_radial_reset=allow_radial_reset, shallow=shallow,
             )
-            for site, entry in zip(atoms.sites, (self.entries[k] for k in sorted(self.entries))):
-                site.embedding.displacement = entry.displacement
-                site.magnetisation = entry.magnetisation.copy()
         set_cluster_center(atoms, self.center)
         return atoms
 
