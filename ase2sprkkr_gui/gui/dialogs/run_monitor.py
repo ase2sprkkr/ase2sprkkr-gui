@@ -15,11 +15,14 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from ase2sprkkr_gui.gui.application.execution_cancellation import RunCancellation
+from ase2sprkkr_gui.gui.dialogs.scf_progress import ScfProgressPage
+from ase2sprkkr_gui.gui.dialogs.jxc_progress import JxcProgressPage
 
 
 logger = logging.getLogger(__name__)
@@ -72,6 +75,8 @@ class RunMonitorWindow(QDialog):
         background_thread_factory: Callable[..., Any] = Thread,
         autostart: bool = True,
         observation_only: bool = False,
+        task_name: str | None = None,
+        scf_tolerance: float | None = None,
     ) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -108,7 +113,24 @@ class RunMonitorWindow(QDialog):
         self._output = QPlainTextEdit(self)
         self._output.setReadOnly(True)
         self._output.setMaximumBlockCount(MAX_OUTPUT_BLOCKS)
-        layout.addWidget(self._output, 1)
+        self._scf_progress: ScfProgressPage | None = None
+        self._jxc_progress: JxcProgressPage | None = None
+        task = (task_name or "").strip().lower()
+        if task == "scf":
+            self._scf_progress = ScfProgressPage(self, target_error=scf_tolerance)
+            info_page = self._scf_progress
+        elif task == "jxc":
+            self._jxc_progress = JxcProgressPage(self)
+            info_page = self._jxc_progress
+        else:
+            info_page = None
+        if info_page is not None:
+            self._tabs = QTabWidget(self)
+            self._tabs.addTab(info_page, "INFO")
+            self._tabs.addTab(self._output, "Output")
+            layout.addWidget(self._tabs, 1)
+        else:
+            layout.addWidget(self._output, 1)
 
         buttons = QHBoxLayout()
         self._stop_btn = QPushButton("Stop monitoring" if observation_only else "Stop", self)
@@ -216,6 +238,10 @@ class RunMonitorWindow(QDialog):
 
     @pyqtSlot(str, str)
     def _append_output(self, text: str, kind: str) -> None:
+        if self._scf_progress is not None:
+            self._scf_progress.consume(text, kind)
+        if self._jxc_progress is not None:
+            self._jxc_progress.consume(text, kind)
         cursor = self._output.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         fmt = QTextCharFormat()
