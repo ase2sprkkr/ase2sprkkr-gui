@@ -29,3 +29,17 @@ icon from the Guided workflow (currently `bulk_crystal.png`).
 The run monitor's copy and save-as actions use original packaged fallback icons
 (`copy-output.svg` and `save-output-as.svg`) when the desktop theme does not
 supply `edit-copy` or `document-save-as`.
+
+The Guided workflow's `calculation-gear.svg` and `result-graph.svg` are
+original Ase2sprkkr icons, with the same navy, teal, and lightly shaded
+palette as the structure editor. The `badge_icon` helper overlays one
+common badge position on the unchanged object artwork: a clock for recent
+structures/inputs/results, a circular arrow for SCF reconvergence, or a
+plus for starting a new SCF calculation from the existing potential.
+
+The adjacent load/import buttons now use the same visual language.
+`input-parameters.svg` identifies an SPR-KKR input file,
+`result-graph.svg` identifies a result file, and `results-folder.svg`
+identifies a directory containing result files. They share a downward
+load-arrow badge instead of the history clock, while the recent-result
+button reuses the unbadged graph document as its subject.
