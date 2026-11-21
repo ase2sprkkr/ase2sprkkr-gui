@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QPlainTextEdit
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPlainTextEdit
 
 from ase2sprkkr_gui.gui.application.execution_cancellation import RunCancellation
 from ase2sprkkr_gui.gui.application.persistent_jobs import PersistentJob
@@ -228,4 +228,126 @@ def test_jxc_monitor_uses_task_specific_info_events():
     )
     assert "JXC results written" in window._jxc_progress.last_info.text()
     assert "number of TAU(I,J)" in window._output.toPlainText()
+    window.close()
+
+
+
+def test_dos_monitor_uses_structured_progress_and_preserves_raw_output():
+    app = QApplication.instance() or QApplication([])
+    window = RunMonitorWindow(
+        lambda cancellation: object(), task_name="DOS", autostart=False
+    )
+    assert window._dos_progress is not None
+    assert [window._tabs.tabText(i) for i in range(2)] == ["INFO", "Output"]
+    assert window._dos_progress.progress.isHidden()
+
+    window._append_output("13/300 do", "out")
+    assert window._dos_progress.last_info.text() == "Preparing DOS calculation..."
+    window._append_output("ne.\n14/300 done.\n", "out")
+    assert window._dos_progress.last_info.text() == "14/300 done."
+    assert window._dos_progress.progress.maximum() == 300
+    assert window._dos_progress.progress.value() == 14
+    assert window._output.toPlainText() == "13/300 done.\n14/300 done.\n"
+
+    window._append_output("15/300 done.\n", "stderr")
+    assert window._dos_progress.progress.value() == 14
+    window.close()
+
+
+def test_run_monitor_copy_and_save_export_complete_raw_output(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window = RunMonitorWindow(lambda cancellation: object(), autostart=False)
+    assert not window._copy_output_btn.isEnabled()
+    assert not window._save_output_btn.isEnabled()
+    assert not window._copy_output_btn.icon().isNull()
+    assert not window._save_output_btn.icon().isNull()
+
+    # Screen limits and synthetic line wrapping must not affect exports.
+    initial = "first line\n" + "".join(
+        f"line {n}\n" for n in range(MAX_OUTPUT_BLOCKS + 10)
+    ) + "x" * (MAX_LOGICAL_LINE_LENGTH + 5)
+    window._append_output(initial, "out")
+    window._append_output("\nstderr ✓\n", "stderr")
+    expected = initial + "\nstderr ✓\n"
+    assert "first line" not in window._output.toPlainText()
+    assert window._copy_output_btn.isEnabled()
+    assert window._save_output_btn.isEnabled()
+
+    window._copy_output_btn.click()
+    assert app.clipboard().text() == expected
+
+    destination = tmp_path / "command-output.txt"
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName",
+        lambda *args, **kwargs: (str(destination), "Text files (*.txt)"),
+    )
+    window._save_output_btn.click()
+    assert destination.read_text(encoding="utf-8") == expected
+
+    # Saving must restore the append position for later live output.
+    window._append_output("later\n", "out")
+    window._save_output_btn.click()
+    assert destination.read_text(encoding="utf-8") == expected + "later\n"
+    window.close()
+
+
+def test_run_monitor_save_cancel_and_error_do_not_discard_output(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    window = RunMonitorWindow(lambda cancellation: object(), autostart=False)
+    window._append_output("kept\n", "out")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: ("", ""))
+    window._save_output_btn.click()
+    assert window._save_output_btn.isEnabled()
+
+    missing = tmp_path / "missing" / "command-output.txt"
+    monkeypatch.setattr(
+        QFileDialog, "getSaveFileName", lambda *a, **k: (str(missing), ""),
+    )
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        lambda _parent, title, message: warnings.append((title, message)),
+    )
+    window._save_output_btn.click()
+    assert len(warnings) == 1
+    assert warnings[0][0] == "Could Not Save Output"
+    window._append_output("more\n", "out")
+    window._copy_output_btn.click()
+    assert app.clipboard().text() == "kept\nmore\n"
+    window.close()
+
+
+
+def test_dos_info_native_energy_blocks_count_points_not_atomic_components():
+    app = QApplication.instance() or QApplication([])
+    window = RunMonitorWindow(
+        lambda cancellation: object(),
+        task_name="DOS",
+        dos_total_points=300,
+        autostart=False,
+    )
+    window._append_output("13 E= 0.4061 0.0100 IT= 1 Ti\n", "out")
+    window._append_output("13 E= 0.4061 0.0100 IT= 2 Co\n", "out")
+    assert window._dos_progress.last_info.text() == "Calculating density of states..."
+    assert window._dos_progress.progress.isHidden()
+
+    window._append_output("14 E= 0.4081 0.0100 IT= 1 Ti\n", "out")
+    assert window._dos_progress.last_info.text() == "13/300 done."
+    assert window._dos_progress.progress.maximum() == 300
+    assert window._dos_progress.progress.value() == 13
+    assert not window._dos_progress.progress.isHidden()
+    window._append_output("14 E= 0.4081 0.0100 IT= 2 Co\n", "out")
+    assert window._dos_progress.progress.value() == 13
+    window.close()
+
+
+def test_dos_info_unknown_total_does_not_show_percentage():
+    app = QApplication.instance() or QApplication([])
+    window = RunMonitorWindow(
+        lambda cancellation: object(), task_name="DOS", autostart=False
+    )
+    window._append_output("13 E= 0.4061 0.0100 IT= 1 Ti\n", "out")
+    window._append_output("14 E= 0.4081 0.0100 IT= 1 Ti\n", "out")
+    assert window._dos_progress.last_info.text() == "13 energy points done."
+    assert window._dos_progress.progress.isHidden()
     window.close()
