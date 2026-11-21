@@ -1,22 +1,24 @@
 from __future__ import annotations
 
 from threading import Thread
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QIcon, QKeySequence, QPalette
+from PyQt6.QtGui import QIcon, QKeySequence, QPalette, QResizeEvent
 from PyQt6.QtWidgets import (
+    QAbstractButton,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QMenu,
+    QPushButton,
     QScrollArea,
     QStyle,
     QSizePolicy,
-    QSplitter,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -33,23 +35,25 @@ from ase2sprkkr_gui.gui.application.window_geometry import manage_window_geometr
 from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceController
 from ase2sprkkr_gui.gui.dialogs.object_view import execute_value_action
 from ase2sprkkr_gui.gui.dialogs.settings import edit_settings
+from ase2sprkkr_gui.gui.misc.colors import blend
 from ase2sprkkr_gui.gui.misc.icons import settings_icon
+from ase2sprkkr_gui.gui.misc.resources import icon_path
 from ase2sprkkr_gui.gui.flows import calculation as calculation_flow
 from ase2sprkkr_gui.gui.flows import custom_calculation as custom_flow
 from ase2sprkkr_gui.gui.flows import files as file_flows
 from ase2sprkkr_gui.gui.flows import structures as structure_flows
 from ase2sprkkr_gui.gui.flows import visualization as visualization_flow
-from ase2sprkkr_gui.gui.recent_presentation import RecentLaunchKind
+from ase2sprkkr_gui.gui.recent_presentation import RecentLaunchKind, recent_menu_items
 from ase2sprkkr_gui.gui.style import (
     SPACE_SM,
     SPACE_XL,
     SPACE_XS,
     SPACE_XXL,
-    button_stylesheet,
-    group_panel_stylesheet,
+    action_card_stylesheet,
     heading_font,
     secondary_text_stylesheet,
 )
+from ase2sprkkr_gui.gui.widgets.centered_icon_buttons import CenteredIconToolButton
 from ase2sprkkr_gui.gui.widgets.result_actions import ResultActionsWidget
 from ase2sprkkr_gui.gui.widgets.structures.overview import StructureOverviewWidget
 from ase2sprkkr_gui.gui.widgets.workflow_actions import WorkflowActionsWidget
@@ -94,6 +98,228 @@ def _check_recent_files(snapshot: RecentFilesSnapshot, signals: _RecentValidatio
     signals.finished.emit(snapshot, find_missing_recent_paths(snapshot))
 
 
+def _navigation_button_stylesheet(palette: QPalette, selector: str) -> str:
+    """A muted, compact counterpart to the larger workflow action cards."""
+    accent = blend(
+        palette.color(QPalette.ColorRole.Button),
+        palette.color(QPalette.ColorRole.Mid), .78,
+    )
+    return (
+        action_card_stylesheet(
+            palette, accent, selector, accent_width=3,
+        )
+        + f"{selector} {{ padding: 3px 7px; }}"
+        + f"{selector}:disabled {{ color: "
+        f"{palette.color(QPalette.ColorRole.PlaceholderText).name()}; }}"
+    )
+
+
+class _RecentFooterButton(CenteredIconToolButton):
+    """Recent action with a compact filename suffix and the complete path tooltip."""
+
+    def __init__(self, title: str, parent: QWidget):
+        super().__init__(parent)
+        self._title = title
+        self._recent_path: str | None = None
+        self._base_tooltip = ""
+        self._display_mode = "full"
+        self._short_title = title
+        self.setText(title)
+
+    def set_recent_path(self, path: str | None) -> None:
+        self._recent_path = path
+        self._refresh_label()
+
+    def set_base_tooltip(self, tooltip: str) -> None:
+        self._base_tooltip = tooltip
+        self._refresh_label()
+
+    def set_short_title(self, title: str) -> None:
+        self._short_title = title
+        self._refresh_label()
+
+    def set_display_mode(self, mode: str) -> None:
+        self._display_mode = mode
+        self._refresh_label()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._refresh_label()
+
+    def _refresh_label(self) -> None:
+        mode = self._display_mode
+        title = self._short_title if mode == "short" else self._title
+        # Display only the basename. The complete path remains in the tooltip
+        # and in the menu, so dropping the ornamental ellipsis loses nothing.
+        label = title
+        if self._recent_path and mode != "icon":
+            label += "\n" + Path(self._recent_path).name
+        tooltip = (
+            f"{self._title}\n{self._recent_path}"
+            if mode == "icon" and self._recent_path else
+            self._title if mode == "icon" else
+            f"{self._base_tooltip}\n{self._recent_path}"
+            if self._recent_path else self._base_tooltip
+        )
+        if self.text() != label:
+            self.setText(label)
+        if self.toolTip() != tooltip:
+            self.setToolTip(tooltip)
+
+
+
+class _HeaderActionBar(QWidget):
+    """Column header which uses the same compact mode as its peers."""
+
+    # Taller, narrower buttons leave the original 93-pixel header unchanged.
+    # Two lines of text can fit below the icon without moving column titles.
+    FULL_WIDTH = 168
+    SHORT_WIDTH = 120
+    BUTTON_HEIGHT = 68
+    COMPACT_SIZE = BUTTON_HEIGHT  # Square icon-only main button.
+    MENU_EXTRA_WIDTH = 22
+    VERTICAL_GAP = 12  # Also used by the unchanged Results utility footer.
+    BAR_HEIGHT = 93
+
+    layoutChanged = pyqtSignal()
+
+    def __init__(self, parent: QWidget, name: str, *, centered: bool = False):
+        super().__init__(parent)
+        self.setObjectName(name)
+        self._centered = centered
+        self.setFixedHeight(self.BAR_HEIGHT)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._buttons: list[QAbstractButton] = []
+        self._labels: dict[QAbstractButton, str] = {}
+        self._short_labels: dict[QAbstractButton, str] = {}
+        self._tooltips: dict[QAbstractButton, str] = {}
+        self._styles: dict[QAbstractButton, str] = {}
+        self._mode = "full"
+        self._mode_applied = False
+        layout = QHBoxLayout(self)
+        # The middle header shares the text/cards' right inset, so its
+        # button row is centered on Calculate rather than on the wider column.
+        layout.setContentsMargins(0, 0, SPACE_XL if centered else 0, 0)
+        layout.setSpacing(0)
+        self._button_row = QHBoxLayout()
+        self._button_row.setContentsMargins(0, 0, 0, 0)
+        self._button_row.setSpacing(2)  # Toolbar only; content gaps stay unchanged.
+        if centered:
+            layout.addStretch(1)
+        layout.addLayout(self._button_row)
+        layout.addStretch(1)
+
+    def register(self, button: QAbstractButton, *, short_title: str) -> None:
+        self._buttons.append(button)
+        self._labels[button] = button.text()
+        self._short_labels[button] = short_title
+        self._tooltips[button] = button.toolTip()
+        self._styles[button] = button.styleSheet()
+        if isinstance(button, _RecentFooterButton):
+            button.set_short_title(short_title)
+        self.layout().removeWidget(button)
+        self._button_row.addWidget(
+            button, 0, Qt.AlignmentFlag.AlignVCenter
+        )
+        button.setIconSize(QSize(26, 26))
+        button.setFixedHeight(self.BUTTON_HEIGHT)
+        button.setProperty("twoLineUnderIcon", True)
+        button.setMinimumWidth(0)
+        button.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self._mode_applied = False
+        self.refresh()
+
+    def set_button_label(
+        self, button: QAbstractButton, title: str,
+        *, short_title: str | None = None,
+    ) -> None:
+        self._labels[button] = title
+        if short_title is not None:
+            self._short_labels[button] = short_title
+        button.setAccessibleName(title)
+        # Reapply the current presentation even when its width has not changed.
+        self._mode_applied = False
+        self.refresh()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, self.BAR_HEIGHT)
+
+    def sizeHint(self) -> QSize:
+        return QSize(0, self.BAR_HEIGHT)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self.refresh()
+
+    def required_mode(self) -> str:
+        visible = sum(not button.isHidden() for button in self._buttons)
+        if not visible:
+            return "full"
+        gaps = (visible - 1) * self._button_row.spacing()
+        available = self.width() - self.layout().contentsMargins().right()
+        if available >= visible * self.FULL_WIDTH + gaps:
+            return "full"
+        if available >= visible * self.SHORT_WIDTH + gaps:
+            return "short"
+        return "icon"
+
+    def refresh(self) -> None:
+        self.layoutChanged.emit()
+
+    def set_mode(self, mode: str) -> None:
+        self._mode = mode
+        self._mode_applied = True
+        for button in self._buttons:
+            width = (
+                self.FULL_WIDTH if mode == "full" else
+                self.SHORT_WIDTH if mode == "short" else
+                self.COMPACT_SIZE + (
+                    self.MENU_EXTRA_WIDTH
+                    if isinstance(button, _RecentFooterButton) else 0
+                )
+            )
+            if button.width() != width or button.minimumWidth() != width:
+                button.setFixedWidth(width)
+
+            if isinstance(button, _RecentFooterButton):
+                button.setToolButtonStyle(
+                    Qt.ToolButtonStyle.ToolButtonIconOnly if mode == "icon"
+                    else Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+                )
+                button.set_display_mode(mode)
+                style = self._styles[button]
+                if mode == "icon":
+                    style += "QToolButton::menu-button { width: 22px; }"
+                button.setStyleSheet(style)
+            elif isinstance(button, QToolButton):
+                button.setToolButtonStyle(
+                    Qt.ToolButtonStyle.ToolButtonIconOnly if mode == "icon"
+                    else Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+                )
+                button.setText(
+                    self._short_labels[button] if mode == "short"
+                    else self._labels[button]
+                )
+                button.setToolTip(
+                    f"{self._labels[button]}\n{self._tooltips[button]}"
+                    if mode == "icon" else self._tooltips[button]
+                )
+            elif isinstance(button, QPushButton):
+                button.setText(
+                    "" if mode == "icon" else
+                    self._short_labels[button] if mode == "short" else
+                    self._labels[button]
+                )
+                button.setToolTip(
+                    f"{self._labels[button]}\n{self._tooltips[button]}"
+                    if mode == "icon" else self._tooltips[button]
+                )
+
+
+
 class WorkflowWindow(QMainWindow):
     """Primary task-oriented Ase2sprkkr application window."""
 
@@ -122,10 +348,14 @@ class WorkflowWindow(QMainWindow):
         self._workflow_planner = WorkflowPlanner(settings=settings)
         self._recent_validation_running = False
         self._recent_validation_signals: _RecentValidationSignals | None = None
+        self._navigation_snapshot: RecentFilesSnapshot | None = None
         self.controller.structureChanged.connect(self._on_structure_changed)
         # Results have their own presenter; they do not change workflow
         # availability unless the controller also emits structureChanged.
         self.recent_history.changed.connect(self._refresh_recent_history)
+        self.controller.inputParametersChanged.connect(
+            lambda _parameters: self._update_navigation(self.recent_history.read_snapshot())
+        )
         self._build_ui()
         self._refresh()
         self._validate_recent_files_async()
@@ -146,45 +376,104 @@ class WorkflowWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
-        root = QHBoxLayout(central)
-        root.setContentsMargins(SPACE_XXL, SPACE_XL, SPACE_XL, SPACE_XL)
-        root.setSpacing(0)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(SPACE_XXL, 0, SPACE_XL, 0)
+        root.setSpacing(SPACE_SM)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal, central)
-        splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(8)
-        root.addWidget(splitter)
-        self._layout_splitter = splitter
 
-        # Treat the first two columns as one resize unit. Their equal
-        # layout stretches keep them the same width when Results is resized.
-        action_columns = QWidget(splitter)
-        action_columns.setObjectName("workflowActionColumns")
-        action_columns_layout = QHBoxLayout(action_columns)
-        action_columns_layout.setContentsMargins(0, 0, 0, 0)
-        action_columns_layout.setSpacing(splitter.handleWidth())
+        # Fixed navigation is separate from the scrollable guided cards.
+        # Keep these controls small and neutral, like the Results controls.
+        def navigation_group(parent: QWidget, name: str) -> _HeaderActionBar:
+            return _HeaderActionBar(
+                parent, name, centered=name == "workflowCalculationNavigation",
+            )
+
+        def navigation_button(
+            group: _HeaderActionBar,
+            label: str,
+            icon: QIcon,
+            tooltip: str,
+            callback: Callable[[], None],
+            *,
+            short_title: str,
+            recent_menu: bool = False,
+        ) -> QToolButton:
+            button = (
+                _RecentFooterButton(label, group)
+                if recent_menu else CenteredIconToolButton(group)
+            )
+            if not recent_menu:
+                button.setText(label)
+            button.setIcon(icon)
+            button.setIconSize(QSize(24, 24))
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setFixedHeight(_HeaderActionBar.BUTTON_HEIGHT)
+            button.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            mid = button.palette().color(QPalette.ColorRole.Mid).name()
+            button.setStyleSheet(
+                _navigation_button_stylesheet(
+                    button.palette(), "QToolButton"
+                )
+                + f"QToolButton::menu-button {{ width: 28px; border-left: 1px solid {mid}; }}"
+            )
+            if recent_menu:
+                button.set_base_tooltip(tooltip)
+                button.setPopupMode(
+                    QToolButton.ToolButtonPopupMode.MenuButtonPopup
+                )
+                button.setMenu(QMenu(button))
+            else:
+                button.setToolTip(tooltip)
+            button.setAccessibleName(label)
+            button.clicked.connect(callback)
+            group.register(button, short_title=short_title)
+            return button
+
+        # Exactly three equal, non-draggable columns. Keep the normal gaps
+        # between their content areas, but let each header use its full width.
+        columns_row = QHBoxLayout()
+        columns_row.setContentsMargins(0, 0, 0, 0)
+        columns_row.setSpacing(SPACE_SM)
+        root.addLayout(columns_row, 1)
+        self._columns_layout = columns_row
 
         # The first column owns both current-structure information and all
         # structural workflows. Its content scrolls as a single unit.
-        structure_column = QWidget(action_columns)
+        structure_column = QWidget(central)
         structure_column.setObjectName("workflowStructureColumn")
         structure_column.setMinimumWidth(300)
+        structure_column.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
         structure_layout = QVBoxLayout(structure_column)
-        structure_layout.setContentsMargins(0, 0, SPACE_XL, 0)
+        structure_layout.setContentsMargins(0, 0, 0, 0)
+        structure_layout.setSpacing(SPACE_SM)
+        structure_column_navigation = navigation_group(
+            structure_column, "workflowStructureNavigation"
+        )
+        structure_layout.addWidget(structure_column_navigation)
 
-        self._structure_title = QLabel("Structure", structure_column)
+        # Keep the existing right inset for ordinary content, but not for
+        # the navigation header: it needs the full width for three actions.
+        structure_detail = QWidget(structure_column)
+        structure_detail_layout = QVBoxLayout(structure_detail)
+        structure_detail_layout.setContentsMargins(0, 0, SPACE_XL, 0)
+        self._structure_title = QLabel("Structure", structure_detail)
         self._structure_title.setObjectName("workflowStructureTitle")
         self._structure_title.setFont(
             heading_font(self._structure_title.font(), "dialog")
         )
-        structure_layout.addWidget(self._structure_title)
+        self._structure_title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        structure_detail_layout.addWidget(self._structure_title)
 
-        self._subtitle = QLabel(structure_column)
+        self._subtitle = QLabel(structure_detail)
         self._subtitle.setWordWrap(True)
         self._subtitle.setStyleSheet(secondary_text_stylesheet(self.palette()))
-        structure_layout.addWidget(self._subtitle)
+        structure_detail_layout.addWidget(self._subtitle)
 
-        structure_scroll = QScrollArea(structure_column)
+        structure_scroll = QScrollArea(structure_detail)
         structure_scroll.setObjectName("workflowStructureActionsScrollArea")
         structure_scroll.setFrameShape(QFrame.Shape.NoFrame)
         structure_scroll.setWidgetResizable(True)
@@ -195,68 +484,94 @@ class WorkflowWindow(QMainWindow):
         structure_body_layout.setSpacing(SPACE_XL)
         structure_body_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self._structure_overview = StructureOverviewWidget(structure_body)
+        self._structure_overview.visualizeRequested.connect(self._visualize_structure)
         structure_body_layout.addWidget(self._structure_overview)
         self._structure_actions = WorkflowActionsWidget(
-            structure_body, column="structure"
+            structure_body, column="structure",
+            excluded_commands=(ContinueRecent, StartOver, VisualizeStructure),
         )
         self._structure_actions.commandRequested.connect(self.execute_workflow_command)
         structure_body_layout.addWidget(self._structure_actions)
         structure_body_layout.addStretch(1)
         structure_scroll.setWidget(structure_body)
-        structure_layout.addWidget(structure_scroll, 1)
-        action_columns_layout.addWidget(structure_column, 1)
+        structure_detail_layout.addWidget(structure_scroll, 1)
+        structure_layout.addWidget(structure_detail, 1)
+        columns_row.addWidget(structure_column, 1)
 
         # Calculation commands have their own column, independently scrollable
         # from structure actions and from the persistent results sidebar.
-        content = QWidget(action_columns)
+        content = QWidget(central)
+        content.setObjectName("workflowCalculateColumn")
         content.setMinimumWidth(300)
+        content.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, SPACE_XL, 0)
-        title = QLabel("Calculate", content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(SPACE_SM)
+        content_navigation = navigation_group(
+            content, "workflowCalculationNavigation"
+        )
+        content_layout.addWidget(content_navigation)
+
+        content_detail = QWidget(content)
+        content_detail_layout = QVBoxLayout(content_detail)
+        content_detail_layout.setContentsMargins(0, 0, SPACE_XL, 0)
+        title = QLabel("Calculate", content_detail)
         title.setObjectName("workflowCalculateTitle")
         title.setFont(heading_font(title.font(), "dialog"))
-        content_layout.addWidget(title)
+        title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        content_detail_layout.addWidget(title)
 
-        self._calculate_notice = QLabel(content)
+        self._calculate_notice = QLabel(content_detail)
         self._calculate_notice.setWordWrap(True)
+        self._calculate_notice.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._calculate_notice.setStyleSheet(
             secondary_text_stylesheet(self.palette())
         )
-        content_layout.addWidget(self._calculate_notice)
+        content_detail_layout.addWidget(self._calculate_notice)
 
-        self._actions = WorkflowActionsWidget(content, column="calculate")
+        self._actions = WorkflowActionsWidget(
+            content, column="calculate",
+            excluded_commands=(CustomTask, RepeatRecentInput),
+        )
         self._actions.commandRequested.connect(self.execute_workflow_command)
         for cards in (self._structure_actions, self._actions):
             cards.naturalCardHeightChanged.connect(self._sync_action_card_heights)
-        action_scroll = QScrollArea(content)
+        action_scroll = QScrollArea(content_detail)
         action_scroll.setObjectName("workflowActionScrollArea")
         action_scroll.setFrameShape(QFrame.Shape.NoFrame)
         action_scroll.setWidgetResizable(True)
         action_scroll.setAlignment(Qt.AlignmentFlag.AlignTop)
         action_scroll.setWidget(self._actions)
-        content_layout.addWidget(action_scroll, 1)
+        content_detail_layout.addWidget(action_scroll, 1)
+        content_layout.addWidget(content_detail, 1)
 
-        action_columns_layout.addWidget(content, 1)
-        splitter.addWidget(action_columns)
+        columns_row.addWidget(content, 1)
 
-        # The sidebar is only a layout container: the result view and the
-        # bottom navigation must be independent, visually separate panels.
-        side = QWidget(splitter)
+        # Results share the same borderless column treatment as the actions.
+        side = QWidget(central)
+        side.setObjectName("workflowResultsColumn")
         side.setMinimumWidth(285)
         side.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(0, 0, 0, 0)
         side_layout.setSpacing(SPACE_SM)
+        side_navigation = navigation_group(
+            side, "workflowResultsNavigation"
+        )
+        side_layout.addWidget(side_navigation)
 
         result_actions_title = QLabel("Results", side)
         result_actions_title.setObjectName("workflowResultsTitle")
         result_actions_title.setFont(
             heading_font(result_actions_title.font(), "dialog")
         )
+        result_actions_title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         side_layout.addWidget(result_actions_title)
 
         self._result_actions = QFrame(side)
-        self._result_actions.setFrameShape(QFrame.Shape.StyledPanel)
+        self._result_actions.setFrameShape(QFrame.Shape.NoFrame)
         result_actions_layout = QVBoxLayout(self._result_actions)
         result_actions_layout.setContentsMargins(SPACE_SM, SPACE_SM, SPACE_SM, SPACE_SM)
         result_actions_layout.setSpacing(SPACE_XS)
@@ -270,48 +585,40 @@ class WorkflowWindow(QMainWindow):
         result_actions_layout.addWidget(self._result_actions_widget, 1)
         side_layout.addWidget(self._result_actions, 1)
 
-        # Keep the application-level navigation actions together at the
-        # bottom of the sidebar, below the workspace results.
-        navigation = QGroupBox("", side)
-        navigation.setObjectName("workflowNavigation")
-        navigation.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        navigation_layout = QHBoxLayout(navigation)
-        navigation_layout.setContentsMargins(SPACE_SM, SPACE_SM, SPACE_SM, SPACE_SM)
-        navigation_layout.setSpacing(SPACE_XS)
+        columns_row.addWidget(side, 1)
 
-        def add_navigation_button(
-            label: str, icon: QIcon, tooltip: str, callback: Callable[[], None]
-        ) -> QToolButton:
-            button = QToolButton(navigation)
-            button.setText(label)
-            button.setIcon(icon)
-            button.setIconSize(QSize(24, 24))
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            button.setMinimumHeight(72)
-            button.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-            )
-            button.setStyleSheet(
-                button_stylesheet(self.palette(), selector="QToolButton")
-            )
-            button.setToolTip(tooltip)
-            button.setAccessibleName(label)
-            button.clicked.connect(callback)
-            navigation_layout.addWidget(button, 1)
-            return button
-
-        self._project_browser_button = add_navigation_button(
-            "Project Browser",
-            QIcon.fromTheme(
-                "folder-open",
-                self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon),
-            ),
-            "Browse projects and past calculations",
-            lambda _checked=False: self.projectBrowserRequested.emit(),
+        # Stable commands belong to the headers of their workflow columns.
+        # Recent Structures retains its position when Start from Scratch appears.
+        self._structure_navigation = structure_column_navigation
+        self._recent_structures_button = navigation_button(
+            structure_column_navigation,
+            "Recent Structures",
+            QIcon(str(icon_path("bulk_crystal.png"))),
+            "Open the latest structure or choose another",
+            lambda: self._open_recent("structure"),
+            short_title="Recent",
+            recent_menu=True,
         )
-        self._load_input_button = add_navigation_button(
+        self._start_over_button = navigation_button(
+            structure_column_navigation,
+            "Start from Scratch",
+            self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload),
+            "Clear the current workspace; existing results are kept",
+            self._start_over,
+            short_title="Start",
+        )
+
+        self._repeat_button = navigation_button(
+            content_navigation,
+            "Repeat Calculation",
+            QIcon(str(icon_path("system-run.svg"))),
+            "Repeat the most recent input or choose another",
+            lambda: self._open_recent("input"),
+            short_title="Repeat",
+            recent_menu=True,
+        )
+        self._load_input_button = navigation_button(
+            content_navigation,
             "Load Input File",
             QIcon.fromTheme(
                 "document-open",
@@ -319,31 +626,205 @@ class WorkflowWindow(QMainWindow):
             ),
             "Load, edit, save or calculate from an SPR-KKR input file",
             self._load_input_file,
+            short_title="Load Input",
         )
-        self._settings_button = add_navigation_button(
-            "Settings", settings_icon(), "Configure Ase2sprkkr (Ctrl+,)", self._open_settings
+        self._custom_button = navigation_button(
+            content_navigation,
+            "Custom Input File",
+            self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon),
+            "Choose a registered SPR-KKR task and configure its parameters",
+            self._custom_task,
+            short_title="Custom Input",
+        )
+
+        self._recent_results_button = navigation_button(
+            side_navigation,
+            "Recent Results",
+            self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogContentsView),
+            "Open the latest result or choose another",
+            lambda: self._open_recent("output"),
+            short_title="Recent",
+            recent_menu=True,
+        )
+        self._result_actions_widget.move_import_controls_to(
+            side_navigation.layout()
+        )
+        for button in (
+            self._result_actions_widget.load_result_button,
+            self._result_actions_widget.import_directory_button,
+        ):
+            button.setStyleSheet(
+                _navigation_button_stylesheet(button.palette(), "QPushButton")
+            )
+            side_navigation.register(
+                button,
+                short_title=(
+                    "Load Result"
+                    if button is self._result_actions_widget.load_result_button
+                    else "Import Directory"
+                ),
+            )
+            side_navigation.set_button_label(
+                button,
+                "Load Result File"
+                if button is self._result_actions_widget.load_result_button
+                else "Import All From Directory",
+            )
+
+        # Keep the Results-only utility toolbar at its original height and
+        # distance from the window edge, without an enclosing ruler.
+        results_footer = QFrame(side)
+        results_footer.setObjectName("workflowResultsFooter")
+        results_footer.setFrameShape(QFrame.Shape.NoFrame)
+        results_footer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        footer_stack = QVBoxLayout(results_footer)
+        footer_stack.setContentsMargins(
+            0, 0, 0, _HeaderActionBar.VERTICAL_GAP
+        )
+        footer_stack.setSpacing(_HeaderActionBar.VERTICAL_GAP)
+        # Preserve the one-pixel layout height previously occupied by the
+        # separator; removing the line must not shift the footer controls.
+        footer_stack.addSpacing(1)
+        footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(0, 0, 0, 0)
+        footer_row.setSpacing(SPACE_XS)
+        footer_stack.addLayout(footer_row)
+
+        def footer_button(
+            label: str, icon: QIcon, tooltip: str,
+            callback: Callable[[], None],
+        ) -> QToolButton:
+            button = CenteredIconToolButton(results_footer)
+            button.setText(label)
+            button.setIcon(icon)
+            button.setIconSize(QSize(26, 26))
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            button.setFixedHeight(68)
+            button.setSizePolicy(
+                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+            )
+            button.setStyleSheet(
+                _navigation_button_stylesheet(button.palette(), "QToolButton")
+            )
+            button.setToolTip(tooltip)
+            button.setAccessibleName(label)
+            button.clicked.connect(callback)
+            footer_row.addWidget(button, 1)
+            return button
+
+        self._project_browser_button = footer_button(
+            "Project Browser",
+            QIcon.fromTheme(
+                "folder-open",
+                self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon),
+            ),
+            "Browse projects and past calculations",
+            lambda: self.projectBrowserRequested.emit(),
+        )
+        self._settings_button = footer_button(
+            "Settings", settings_icon(), "Configure Ase2sprkkr (Ctrl+,)",
+            self._open_settings,
         )
         self._settings_button.setShortcut(QKeySequence("Ctrl+,"))
-        self._close_button = add_navigation_button(
+        self._close_button = footer_button(
             "Close",
             QIcon.fromTheme(
                 "application-exit",
                 self.style().standardIcon(QStyle.StandardPixmap.SP_DialogCloseButton),
             ),
-            "Close Ase2sprkkr (Ctrl+Q)",
-            self.close,
+            "Close Ase2sprkkr (Ctrl+Q)", self.close,
         )
         self._close_button.setShortcut(QKeySequence("Ctrl+Q"))
-        navigation.setStyleSheet(
-            group_panel_stylesheet(
-                self.palette(), self.palette().color(QPalette.ColorRole.Highlight)
-            )
+        side_layout.addWidget(
+            results_footer, alignment=Qt.AlignmentFlag.AlignBottom
         )
-        side_layout.addWidget(navigation, alignment=Qt.AlignmentFlag.AlignBottom)
-        splitter.addWidget(side)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([880, 380])
+        self._results_footer = results_footer
+
+        # All three headers switch modes together, even when only one column
+        # becomes too narrow for its full labels.
+        self._header_bars = (
+            structure_column_navigation, content_navigation, side_navigation,
+        )
+        self._structure_navigation = structure_column_navigation
+        self._calculate_navigation = content_navigation
+        self._syncing_headers = False
+        for bar in self._header_bars:
+            bar.layoutChanged.connect(self._sync_header_modes)
+        self._sync_header_modes()
+
+    def _sync_header_modes(self) -> None:
+        if getattr(self, "_syncing_headers", False):
+            return
+        self._syncing_headers = True
+        try:
+            modes = ("full", "short", "icon")
+            mode = max(
+                (bar.required_mode() for bar in self._header_bars),
+                key=modes.index,
+            )
+            for bar in self._header_bars:
+                if bar._mode != mode or not bar._mode_applied:
+                    bar.set_mode(mode)
+        finally:
+            self._syncing_headers = False
+
+    def _open_recent(self, kind: str, path: str | None = None) -> None:
+        """Use the latest path for the main button, or an explicit menu item."""
+        paths = self.recent_history.paths(kind)
+        chosen = path if path is not None else (paths[0] if paths else None)
+        if chosen is None:
+            return
+        if kind == "input":
+            self.execute_workflow_command(RepeatRecentInput(chosen))
+        else:
+            self._continue_recent(kind, chosen)
+
+    def _update_navigation(self, snapshot: RecentFilesSnapshot) -> None:
+        """Refresh button availability and rebuild menus only for changed history."""
+        has_structure = self.controller.atoms is not None
+        has_workspace = (
+            has_structure
+            or self.controller.unresolved_cluster_path is not None
+            or self.controller.input_parameters is not None
+        )
+        self._start_over_button.setVisible(has_workspace)
+        self._start_over_button.setEnabled(has_workspace)
+        self._structure_navigation.refresh()
+        label = "Custom Calculation" if has_structure else "Custom Input File"
+        self._calculate_navigation.set_button_label(
+            self._custom_button, label,
+            short_title="Custom Calculation" if has_structure else "Custom Input",
+        )
+
+        if snapshot == self._navigation_snapshot:
+            return
+        self._navigation_snapshot = snapshot
+        for kind, button in (
+            ("structure", self._recent_structures_button),
+            ("input", self._repeat_button),
+            ("output", self._recent_results_button),
+        ):
+            paths = snapshot.paths(kind)
+            button.setEnabled(bool(paths))
+            button.set_recent_path(paths[0] if paths else None)
+            menu = button.menu()
+            menu.clear()
+            for item in recent_menu_items(paths):
+                action = menu.addAction(item.label)
+                action.setToolTip(item.tooltip)
+                action.triggered.connect(
+                    lambda _checked=False, item_kind=kind, item_path=item.path:
+                    self._open_recent(item_kind, item_path)
+                )
+            if kind == "output" and paths:
+                menu.addSeparator()
+                menu.addAction("Load all results").triggered.connect(
+                    lambda _checked=False: self.execute_workflow_command(
+                        LoadAllRecentResults()
+                    )
+                )
 
     def _sync_action_card_heights(self) -> None:
         height = max(
@@ -354,7 +835,8 @@ class WorkflowWindow(QMainWindow):
         self._actions.set_uniform_card_height(height)
 
     def _refresh_recent_history(self) -> None:
-        # Only input-history changes affect Repeat calculation in a loaded workspace.
+        self._update_navigation(self.recent_history.read_snapshot())
+        # Only input-history changes affect the planned action cards in a loaded workspace.
         inputs_changed = self.recent_history.paths("input") != self._displayed_recent_inputs
         if inputs_changed or (
             self.controller.atoms is None
@@ -416,13 +898,14 @@ class WorkflowWindow(QMainWindow):
         self._subtitle.setVisible(bool(plan.subtitle) and (atoms is None or invalid_cluster))
         self._structure_actions.set_plan(plan)
         self._actions.set_plan(plan)
+        self._update_navigation(snapshot)
         if atoms is None:
             self._calculate_notice.setText(
-                "Load or create a structure to enable calculations."
+                "First, create a structure or load an existing structure or potential."
             )
         else:
             self._calculate_notice.setText(
-                "No calculation is available for the current structure."
+                "No guided calculation is available for the current structure."
             )
         self._calculate_notice.setVisible(not self._actions.has_actions)
 
