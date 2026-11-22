@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from shutil import copyfileobj
 from tempfile import SpooledTemporaryFile
 from threading import Thread
@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -25,13 +26,15 @@ from PyQt6.QtWidgets import (
 )
 
 from ase2sprkkr_gui.gui.application.execution_cancellation import RunCancellation
-from ase2sprkkr_gui.gui.dialogs.scf_progress import ScfProgressPage
+from ase2sprkkr_gui.gui.dialogs.scf_progress import ScfProgressPage, scf_tolerance_from_parameters
 from ase2sprkkr_gui.gui.dialogs.jxc_progress import JxcProgressPage
 from ase2sprkkr_gui.gui.dialogs.dos_progress import DosProgressPage
 from ase2sprkkr_gui.gui.dialogs.bsf_progress import BsfProgressPage
 from ase2sprkkr_gui.gui.dialogs.spleed_progress import SpleedProgressPage
 from ase2sprkkr_gui.gui.dialogs.arpes_progress import ArpesProgressPage
 from ase2sprkkr_gui.gui.dialogs.xas_progress import XasProgressPage
+from ase2sprkkr.outputs.readers.dos import dos_total_points_from_parameters
+from ase2sprkkr.outputs.readers.xas import xas_total_points_from_parameters
 from ase2sprkkr_gui.gui.misc.resources import icon_path
 
 
@@ -54,6 +57,43 @@ logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_BLOCKS = 4096
 MAX_LOGICAL_LINE_LENGTH = 4096
+
+
+def info_page_settings(task_name: str | None, parameters: Any) -> dict[str, Any]:
+    """Input-derived progress settings shared by live and saved INFO views.
+
+    Only the input's own task matters: an absent, incomplete or untrusted
+    parameter source must not cause us to guess an energy total or tolerance.
+    """
+    task = str(task_name or "").strip().lower()
+    if task == "scf":
+        return {"scf_tolerance": scf_tolerance_from_parameters(parameters)}
+    if task == "dos":
+        return {"dos_total_points": dos_total_points_from_parameters(parameters)}
+    if task == "xas":
+        return {"xas_total_points": xas_total_points_from_parameters(parameters)}
+    return {}
+
+
+def create_info_page(
+    task_name: str | None,
+    parent: QWidget,
+    *,
+    scf_tolerance: float | None = None,
+    dos_total_points: int | None = None,
+    xas_total_points: int | None = None,
+) -> QWidget | None:
+    """Construct the same task-specific INFO widget for live and saved runs."""
+    task = str(task_name or "").strip().lower()
+    factory = _INFO_PAGE_FACTORIES.get(task)
+    if factory is None:
+        return None
+    page_options = {
+        "scf": {"target_error": scf_tolerance},
+        "dos": {"total_points": dos_total_points},
+        "xas": {"total_points": xas_total_points},
+    }
+    return factory(parent, **page_options.get(task, {}))
 
 
 def state_label(state: Any) -> str:
@@ -93,6 +133,7 @@ class RunMonitorWindow(QDialog):
         *,
         title: str = "Calculation Run",
         header: str | None = None,
+        header_fields: Sequence[tuple[str, str]] | None = None,
         initial_status: str = "",
         job_id: str | None = None,
         warning_title: str = "Warning",
@@ -127,35 +168,67 @@ class RunMonitorWindow(QDialog):
         self.refreshed.connect(self._set_status)
 
         layout = QVBoxLayout(self)
-        if header:
-            header_widget = QLabel(header, self)
-            header_widget.setWordWrap(True)
-            layout.addWidget(header_widget)
+        # Keep labels aligned independently from their variable-length values.
+        # Two label/value groups per row make room for the result tabs below.
+        self._header_grid = QGridLayout()
+        self._header_grid.setContentsMargins(0, 0, 0, 0)
+        self._header_grid.setHorizontalSpacing(10)
+        self._header_grid.setVerticalSpacing(3)
+        self._header_grid.setColumnStretch(1, 3)
+        self._header_grid.setColumnStretch(3, 2)
 
-        self._job_id_label = QLabel(self)
-        self._job_id_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
+        def add_field(label: str, value: str, index: int) -> tuple[QLabel, QLabel]:
+            row, pair = divmod(index, 2)
+            caption = QLabel(f"{label}:", self)
+            caption.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            content = QLabel(str(value), self)
+            content.setWordWrap(True)
+            content.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            self._header_grid.addWidget(caption, row, pair * 2)
+            self._header_grid.addWidget(content, row, pair * 2 + 1)
+            return caption, content
+
+        if header_fields is None:
+            # Backwards-compatible free-form headers supplied by other callers.
+            fields = []
+            for line in (header or "").splitlines():
+                if not line.strip():
+                    continue
+                if ":" in line:
+                    label, value = line.split(":", 1)
+                    fields.append((label.strip(), value.strip()))
+                else:
+                    fields.append(("Details", line.strip()))
+        else:
+            fields = list(header_fields)
+
+        for index, (label, value) in enumerate(fields):
+            add_field(label, value, index)
+
+        # Job identity and state can arrive or change while the window is open.
+        # Place both on the same final row, avoiding two more full-width lines.
+        dynamic_row = (len(fields) + 1) // 2
+        self._job_id_title, self._job_id_label = add_field(
+            "Job ID", "", dynamic_row * 2
         )
-        layout.addWidget(self._job_id_label)
+        self._status_title, self._status = add_field(
+            "Status", initial_status, dynamic_row * 2 + 1
+        )
         self.set_job_id(job_id)
-
-        self._status = QLabel(initial_status, self)
-        layout.addWidget(self._status)
+        layout.addLayout(self._header_grid)
 
         self._output = QPlainTextEdit(self)
         self._output.setReadOnly(True)
         self._output.setMaximumBlockCount(MAX_OUTPUT_BLOCKS)
-        task = (task_name or "").strip().lower()
-        # Only these specialized pages accept input-derived progress settings.
-        page_options = {
-            "scf": {"target_error": scf_tolerance},
-            "dos": {"total_points": dos_total_points},
-            "xas": {"total_points": xas_total_points},
-        }
-        page_factory = _INFO_PAGE_FACTORIES.get(task)
-        self._info_page = (
-            page_factory(self, **page_options.get(task, {}))
-            if page_factory is not None else None
+        self._info_page = create_info_page(
+            task_name, self,
+            scf_tolerance=scf_tolerance,
+            dos_total_points=dos_total_points,
+            xas_total_points=xas_total_points,
         )
         self._consume_info = (
             self._info_page.consume if self._info_page is not None else None
@@ -214,10 +287,9 @@ class RunMonitorWindow(QDialog):
 
     def set_job_id(self, job_id: str | None) -> None:
         """Show the stable persistent run ID once one is known."""
-        self._job_id_label.setText(
-            f"Job ID: {job_id}" if job_id else ""
-        )
+        self._job_id_label.setText(job_id or "")
         self._job_id_label.setVisible(bool(job_id))
+        self._job_id_title.setVisible(bool(job_id))
 
     @property
     def runner(self) -> Any | None:

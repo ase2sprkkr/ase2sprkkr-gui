@@ -170,13 +170,50 @@ def test_attached_monitor_stop_button_describes_observation_only():
     assert window._cancellation._observation_only
 
 
+def test_monitor_header_aligns_two_label_value_groups_per_row():
+    app = QApplication.instance() or QApplication([])
+    window = RunMonitorWindow(
+        lambda _cancellation: object(),
+        header_fields=(
+            ("Directory", "/tmp/Project/New"),
+            ("Execution", "Local execution · direct"),
+            ("Executables", "/home/user/kkr/bin"),
+            ("MPI", "automatic"),
+        ),
+        initial_status="Running",
+        autostart=False,
+    )
+    grid = window._header_grid
+    assert [grid.itemAtPosition(0, col).widget().text() for col in range(4)] == [
+        "Directory:", "/tmp/Project/New",
+        "Execution:", "Local execution · direct",
+    ]
+    assert [grid.itemAtPosition(1, col).widget().text() for col in range(4)] == [
+        "Executables:", "/home/user/kkr/bin", "MPI:", "automatic",
+    ]
+    assert [grid.itemAtPosition(2, col).widget().text() for col in range(4)] == [
+        "Job ID:", "", "Status:", "Running",
+    ]
+    assert grid.itemAtPosition(0, 1).widget().wordWrap()
+    assert window._job_id_title.isHidden()
+    window.set_job_id("run-123")
+    assert not window._job_id_title.isHidden()
+    assert window._job_id_label.text() == "run-123"
+    window._set_status("Finished")
+    assert window._status.text() == "Finished"
+    window.close()
+
+
 def test_attached_monitor_displays_selectable_persistent_job_id():
     app = QApplication.instance() or QApplication([])
     job = _job()
     window = create_attached_run_monitor_window(job, _Source(None), autostart=False)
 
-    assert window._job_id_label.text() == f"Job ID: {job.id}"
+    assert window._job_id_label.text() == job.id
     assert not window._job_id_label.isHidden()
+    grid = window._header_grid
+    assert grid.itemAtPosition(0, 0).widget().text() == "Directory:"
+    assert grid.itemAtPosition(0, 2).widget().text() == "Execution:"
     window.close()
 
 
@@ -188,7 +225,7 @@ def test_new_run_displays_job_id_when_persistent_id_arrives():
 
     assert window._job_id_label.isHidden()
     window._persistent_job_changed_received("run-17")
-    assert window._job_id_label.text() == "Job ID: run-17"
+    assert window._job_id_label.text() == "run-17"
     assert not window._job_id_label.isHidden()
     assert ids == ["run-17"]
     window.close()
@@ -623,12 +660,60 @@ def test_saved_result_window_reuses_completed_run_pages(_qt_application):
 
     assert window.windowTitle() == "Saved DOS results"
     assert [window._tabs.tabText(i) for i in range(window._tabs.count())] == [
-        "Result Overview", "example.dos",
+        "Output", "Result Overview", "example.dos",
     ]
+    assert "not been loaded" in window._output.toPlainText()
     window.show()
     _qt_application.processEvents()
     window.close()
     _qt_application.processEvents()
+
+
+def test_reopened_spleed_result_restores_info_and_stdout(tmp_path, _qt_application):
+    from ase2sprkkr_gui.gui.application.saved_output import read_saved_output
+    from ase2sprkkr_gui.gui.dialogs.run_results import CompletedResultWindow
+
+    output = tmp_path / "Fe2_SPLEED.out"
+    row = "  ".join(f"{value:12.5E}" for value in (11., .5, 0., 0., 0., 0.))
+    output.write_text(
+        row + "\nnext output section\n"
+        "program stopped regularly via STOP_REGULAR\n",
+        encoding="utf-8",
+    )
+    result = SimpleNamespace(
+        task_name="spleed", output_file=str(output),
+        output_values={}, result_values={},
+    )
+    saved_output = read_saved_output(result)
+    assert saved_output.warning is None
+
+    window = CompletedResultWindow(result, saved_output=saved_output)
+    assert [window._tabs.tabText(i) for i in range(window._tabs.count())] == [
+        "INFO", "Output",
+    ]
+    assert "SPLEED calculation finished" in window._info_page.last_info.text()
+    assert "spectral output" in window._info_page.events.toPlainText()
+    assert "11.00000E+00" in window._output.toPlainText()
+    window.close()
+
+
+def test_reopened_spleed_shows_warning_instead_of_replaying_missing_output(
+    tmp_path, _qt_application,
+):
+    from ase2sprkkr_gui.gui.application.saved_output import read_saved_output
+    from ase2sprkkr_gui.gui.dialogs.run_results import CompletedResultWindow
+
+    result = SimpleNamespace(
+        task_name="spleed", output_file=str(tmp_path / "missing.out"),
+        output_values={}, result_values={},
+    )
+    window = CompletedResultWindow(result, saved_output=read_saved_output(result))
+    assert [window._tabs.tabText(i) for i in range(window._tabs.count())] == [
+        "INFO", "Output",
+    ]
+    assert "unavailable" in window._info_page.text()
+    assert "unavailable" in window._output.toPlainText()
+    window.close()
 
 
 def test_reopening_hidden_active_monitor_restores_completion_presentation():
@@ -651,4 +736,84 @@ def test_reopening_hidden_active_monitor_restores_completion_presentation():
     assert not window._close_requested
     assert window.isVisible()
     window._thread = None
+    window.close()
+
+
+def test_saved_dos_replay_matches_live_monitor_with_mpi_energy_total(_qt_application):
+    """Restored ENERGY.NE must yield the same progress events as live stdout."""
+    from ase2sprkkr_gui.gui.application.saved_output import SavedOutput
+    from ase2sprkkr_gui.gui.application.result_store import ResultRecord
+    from ase2sprkkr_gui.gui.dialogs.run_results import CompletedResultWindow
+    from ase2sprkkr_gui.gui.dialogs.run_monitor import info_page_settings
+
+    parameters = SimpleNamespace(ENERGY=SimpleNamespace(NE=lambda: 300))
+    result = SimpleNamespace(
+        task_name="DOS", output_values={}, result_values={},
+    )
+    record = ResultRecord(
+        id=1, result=result, task_name="DOS", structure_id=None,
+        input_state_id=None, output_state_id=None, input_parameters=parameters,
+        directory=None, result_files={},
+    )
+    stdout = (
+        "MPI calculation with NPROCS = 4\n"
+        " 226 E= 0.4061 0.0100 IT= 1 Fe\n"
+        " 227 E= 0.4081 0.0100 IT= 1 Fe\n"
+        " 228 E= 0.4101 0.0100 IT= 1 Fe\n"
+        "program stopped regularly via STOP_REGULAR\n"
+    )
+    live = RunMonitorWindow(
+        lambda _: object(), task_name="DOS",
+        **info_page_settings("DOS", parameters), autostart=False,
+    )
+    live._append_output(stdout, "out")
+    reopened = CompletedResultWindow(
+        result, record=record, saved_output=SavedOutput(text=stdout),
+    )
+    assert reopened._info_page.progress.maximum() == 300
+    assert reopened._info_page.progress.value() == 300
+    assert reopened._info_page.progress.isHidden() is False
+    assert reopened._info_page.last_info.text() == "300/300 done."
+    assert reopened._info_page.events.toPlainText() == live._info_page.events.toPlainText()
+    live.close()
+    reopened.close()
+
+
+def test_saved_xas_replay_recovers_input_energy_total(_qt_application):
+    from ase2sprkkr_gui.gui.application.saved_output import SavedOutput
+    from ase2sprkkr_gui.gui.dialogs.run_results import CompletedResultWindow
+
+    parameters = SimpleNamespace(ENERGY=SimpleNamespace(NE=lambda: 180))
+    result = SimpleNamespace(
+        task_name="XAS", input_parameters=parameters,
+        output_values={}, result_values={},
+    )
+    stdout = " LOOP 1   75 E= 0.735 0.001  IQ= 1  IT= 1\n"
+    window = CompletedResultWindow(result, saved_output=SavedOutput(text=stdout))
+    assert window._info_page.progress.maximum() == 180
+    assert window._info_page.progress.value() == 74
+    assert window._info_page.last_info.text() == "Calculating XAS energy 75/180..."
+    window.close()
+
+
+def test_saved_dos_partial_output_displays_info_warning(_qt_application):
+    from ase2sprkkr_gui.gui.application.saved_output import SavedOutput
+    from ase2sprkkr_gui.gui.dialogs.run_results import CompletedResultWindow
+
+    params = SimpleNamespace(ENERGY=SimpleNamespace(NE=lambda: 300))
+    result = SimpleNamespace(
+        task_name="DOS", input_parameters=params,
+        output_values={}, result_values={},
+    )
+    window = CompletedResultWindow(
+        result,
+        saved_output=SavedOutput(
+            text="MPI calculation with NPROCS = 4\n"
+                 " 226 E= 0.4061 0.0100 IT= 1 Fe\n",
+            truncated=True,
+        ),
+    )
+    assert window._info_page.progress.maximum() == 300
+    assert "Partial INFO" in window._info_page.layout().itemAt(0).widget().text()
+    assert "Earlier output was omitted" in window._output.toPlainText()
     window.close()
