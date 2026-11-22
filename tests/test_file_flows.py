@@ -383,7 +383,7 @@ def test_load_output_registers_reusable_potential_without_activating_it(
         directory=str(tmp_path),
         input_parameters=None,
     )
-    monkeypatch.setattr(file_flows, "load_result_file", lambda *_args: loaded)
+    monkeypatch.setattr(file_flows, "load_result_file", lambda *_args, **_kwargs: loaded)
 
     original_atoms = Atoms("Cu", cell=(3, 3, 3), pbc=True)
     controller = WorkspaceController(WorkspaceState(atoms=original_atoms))
@@ -418,7 +418,7 @@ def test_load_output_does_not_remember_unreadable_potential(tmp_path, monkeypatc
         directory=str(tmp_path),
         input_parameters=None,
     )
-    monkeypatch.setattr(file_flows, "load_result_file", lambda *_args: loaded)
+    monkeypatch.setattr(file_flows, "load_result_file", lambda *_args, **_kwargs: loaded)
     warnings = []
     monkeypatch.setattr(
         file_flows.QMessageBox, "warning",
@@ -504,7 +504,7 @@ def test_reopening_unchanged_result_reuses_parsed_output(tmp_path, monkeypatch):
     reads = []
     monkeypatch.setattr(
         file_flows, "load_result_file",
-        lambda path: reads.append(path) or loaded,
+        lambda path, **_kwargs: reads.append(path) or loaded,
     )
     controller = WorkspaceController()
     history = RecentFiles(tmp_path / "recent.json")
@@ -528,7 +528,8 @@ def test_reopening_unchanged_result_reuses_parsed_output(tmp_path, monkeypatch):
 def test_directory_import_keeps_colliding_scf_outputs_without_false_pot_provenance(
     tmp_path, monkeypatch,
 ):
-    from types import SimpleNamespace
+    from ase2sprkkr.outputs import FileAssociation
+    from ase2sprkkr.outputs.task_result import TaskResult
     from ase2sprkkr_gui.gui.application.result_loading import LoadedResult
 
     outputs = (tmp_path / "one.out", tmp_path / "two.out")
@@ -543,10 +544,18 @@ def test_directory_import_keeps_colliding_scf_outputs_without_false_pot_provenan
     warnings = []
 
     def load(path, *, cache=None):
+        result = TaskResult(None, None, tmp_path, output_file=path, task_name="SCF")
+        result.produces_potential = True
+        result.files.add_file("converged", common)
+        result.files["converged"].set_association(
+            FileAssociation.NOT_THIS_RESULT if path == outputs[0]
+            else FileAssociation.LIKELY,
+            evidence="newer_scf_stdout" if path == outputs[0]
+            else "newest_scf_stdout",
+            associated_with=outputs[1] if path == outputs[0] else None,
+        )
         return LoadedResult(
-            result=SimpleNamespace(
-                task_name="scf", produces_potential=True, output_values={},
-            ),
+            result=result,
             output_path=path,
             potential_path=common,
             atoms=Atoms("Fe", cell=(3, 3, 3), pbc=True),
