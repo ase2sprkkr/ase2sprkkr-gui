@@ -18,6 +18,8 @@ from ase2sprkkr_gui.ase.copy import copy_for_edit
 from ase2sprkkr_gui.gui.application.recent_files import RecentFiles, RecentKind
 from ase2sprkkr_gui.gui.application.result_loading import (
     LoadedResult,
+    ResultImportCache,
+    disambiguate_scf_potentials,
     PotentialVersionChanged,
     load_potential_atoms,
     load_result_file,
@@ -346,49 +348,63 @@ def load_all_recent_outputs(
 
     def read_all():
         loaded, failures = [], []
+        cache = ResultImportCache()
         for path in paths:
             try:
-                loaded.append((path, load_result_file(path)))
+                loaded.append((path, load_result_file(path, cache=cache)))
             except Exception as exc:  # noqa: BLE001 - unrelated/stale files must not interrupt the batch
                 failures.append((path.name, str(exc)))
-        return loaded, failures
+        loaded, ambiguous = disambiguate_scf_potentials(loaded, cache=cache)
+        return loaded, failures, ambiguous
+
+    def publish(read_results):
+        loaded, failures, ambiguous = read_results
+        imported: list[Path] = []
+        potential_entries: list[tuple[RecentKind, Path]] = []
+        selected_id = None
+        with controller.batch_external_results():
+            for path, result in loaded:
+                try:
+                    adoption = controller.adopt_external_result(result)
+                    if adoption.record is not None:
+                        selected_id = adoption.record.id
+                    if adoption.potential_path is not None and adoption.potential_error is None:
+                        potential_entries.append(("structure", adoption.potential_path))
+                    imported.append(path)
+                except Exception as exc:  # noqa: BLE001 - independent results
+                    failures.append((path.name, str(exc)))
+
+        # One result-tree rebuild, followed by one recent-files update.
+        recent_files.remember_many(potential_entries, preserve_last_kind=True)
+        if selected_id is not None:
+            controller.resultSelectionRequested.emit(selected_id)
+        return imported, failures, ambiguous
 
     try:
-        loaded, failures = run_modal_task(
+        imported, failures, ambiguous = run_modal_task(
             parent, read_all,
             title="Loading Recent Results",
             label="Reading recent SPR-KKR results…",
+            on_success=publish,
         )
-    except Exception as exc:  # noqa: BLE001 - reader error
+    except Exception as exc:  # noqa: BLE001 - reader or presentation error
         QMessageBox.critical(parent, "Loading Recent Results Failed", str(exc))
         return ()
 
-    imported: list[Path] = []
-    potential_entries: list[tuple[RecentKind, Path]] = []
-    selected_id = None
-    for path, result in loaded:
-        try:
-            adoption = controller.adopt_external_result(result)
-            if adoption.record is not None:
-                selected_id = adoption.record.id
-            if adoption.potential_path is not None and adoption.potential_error is None:
-                potential_entries.append(("structure", adoption.potential_path))
-            imported.append(path)
-        except Exception as exc:  # noqa: BLE001 - continue with independent results
-            failures.append((path.name, str(exc)))
-
-    # The outputs are already in recent history: preserve their order and
-    # selected kind while registering reusable potentials in one notification.
-    recent_files.remember_many(potential_entries, preserve_last_kind=True)
-    if selected_id is not None:
-        controller.resultSelectionRequested.emit(selected_id)
-    if failures:
-        summary = "\n".join(f"{name}: {reason}" for name, reason in failures[:8])
-        QMessageBox.warning(
-            parent, "Loading Recent Results",
-            f"Imported {len(imported)} result(s); "
-            f"skipped {len(failures)} file(s):\n{summary}",
-        )
+    if failures or ambiguous:
+        messages = [f"Imported {len(imported)} result(s)."]
+        if failures:
+            summary = "\n".join(f"{name}: {reason}" for name, reason in failures[:8])
+            messages.append(f"Skipped {len(failures)} file(s):\n{summary}")
+        if ambiguous:
+            messages.append(
+                "Multiple SCF outputs reference the same potential. "
+                "Only the uniquely newest .out (by modification time) "
+                "keeps the potential; older or tied outputs have no reusable "
+                "structure:\n"
+                + "\n".join(ambiguous[:8])
+            )
+        QMessageBox.warning(parent, "Loading Recent Results", "\n\n".join(messages))
     return tuple(imported)
 
 
@@ -404,7 +420,7 @@ def load_output_directory(
         raise NotADirectoryError(folder)
     candidates = sorted(
         (p for p in folder.iterdir()
-         if p.is_file() and p.suffix.lower() in {".out", ".log", ".txt"}),
+         if p.is_file() and p.suffix.lower() == ".out"),
         key=lambda p: p.name.casefold(),
     )
     if not candidates:
@@ -415,45 +431,61 @@ def load_output_directory(
 
     def read_all():
         loaded, failures = [], []
+        cache = ResultImportCache()
         for path in candidates:
             try:
-                loaded.append((path, load_result_file(path)))
+                loaded.append((path, load_result_file(path, cache=cache)))
             except Exception as exc:  # noqa: BLE001 - unrelated logs may exist
                 failures.append((path.name, str(exc)))
-        return loaded, failures
+        loaded, ambiguous = disambiguate_scf_potentials(loaded, cache=cache)
+        return loaded, failures, ambiguous
+
+    def publish(read_results):
+        loaded, failures, ambiguous = read_results
+        imported = []
+        entries: list[tuple[RecentKind, Path]] = []
+        with controller.batch_external_results():
+            for index, (path, result) in enumerate(loaded):
+                try:
+                    adoption = controller.adopt_external_result(
+                        result, select_result=index == len(loaded) - 1
+                    )
+                except Exception as exc:  # noqa: BLE001 - independent outputs
+                    failures.append((path.name, str(exc)))
+                    continue
+                if adoption.potential_path is not None and adoption.potential_error is None:
+                    entries.append(("structure", adoption.potential_path))
+                entries.append(("output", path))
+                imported.append(path)
+        recent_files.remember_many(entries)
+        return imported, failures, ambiguous
 
     try:
-        loaded, failures = run_modal_task(
+        imported, failures, ambiguous = run_modal_task(
             parent, read_all,
             title="Importing Results",
             label="Reading SPR-KKR outputs…",
+            on_success=publish,
         )
-    except Exception as exc:  # noqa: BLE001 - backend errors
+    except Exception as exc:  # noqa: BLE001 - backend or presentation errors
         QMessageBox.critical(parent, "Directory Import Failed", str(exc))
         return ()
 
-    imported = []
-    for index, (path, result) in enumerate(loaded):
-        adoption = controller.adopt_external_result(
-            result, select_result=index == len(loaded) - 1
-        )
-        recent_files.remember_result(
-            path,
-            potential_path=(
-                adoption.potential_path if adoption.potential_error is None else None
-            ),
-        )
-        imported.append(path)
-
-    if failures:
-        summary = "\n".join(
-            f"{name}: {reason}" for name, reason in failures[:8]
-        )
-        QMessageBox.warning(
-            parent, "Output Directory",
-            f"Imported {len(imported)} result(s). "
-            f"Skipped {len(failures)} file(s):\n{summary}",
-        )
+    if failures or ambiguous:
+        messages = [f"Imported {len(imported)} result(s)."]
+        if failures:
+            summary = "\n".join(
+                f"{name}: {reason}" for name, reason in failures[:8]
+            )
+            messages.append(f"Skipped {len(failures)} file(s):\n{summary}")
+        if ambiguous:
+            messages.append(
+                "Multiple SCF outputs reference the same potential. "
+                "Only the uniquely newest .out (by modification time) "
+                "keeps it. Older or tied outputs were imported without "
+                "a reusable structure:\n" + "\n".join(ambiguous[:8])
+            )
+        QMessageBox.warning(parent, "Output Directory", "\n\n".join(messages))
     elif imported:
         QMessageBox.information(
             parent, "Output Directory",
@@ -475,7 +507,7 @@ def choose_and_load_output_directory(
     dialog.setFileMode(QFileDialog.FileMode.Directory)
     dialog.setOption(QFileDialog.Option.ShowDirsOnly, False)
     dialog.setNameFilters([
-        "SPR-KKR Output Files (*.out *.log *.txt)",
+        "SPR-KKR Output Files (*.out)",
         "All Files (*)",
     ])
     dialog.setViewMode(QFileDialog.ViewMode.Detail)
@@ -488,15 +520,74 @@ def choose_and_load_output_directory(
     )
 
 
-def _read_output(file_path: str | Path, parent: QWidget) -> LoadedResult | None:
+def _cached_output(
+    controller: WorkspaceController, file_path: str | Path,
+) -> LoadedResult | None:
+    """Reuse an imported file only if its output and structural source remain current."""
+    record = controller.result_store.result_for_external_source(file_path)
+    if record is None:
+        return None
+    # Scientific result files can change without the stdout changing.
+    # Do not reuse parsed values when any captured artifact is now stale.
+    if any(not version.is_current() for version in record.result_files.values()):
+        return None
+    if record.potential_path is not None:
+        state = controller.result_store.state_for_result(record)
+        if (
+            state is None or state.potential_version is None
+            or not state.potential_version.is_current()
+            or any(not version.is_current() for version in state.source_dependencies)
+        ):
+            return None
+    return LoadedResult(
+        result=record.result,
+        output_path=record.output_path,
+        potential_path=record.potential_path,
+        atoms=None,  # The already-recorded structure state is authoritative.
+        potential_error=None,
+        directory=record.directory,
+        input_parameters=record.input_parameters,
+        persistent_ref=record.persistent_ref,
+    )
+
+
+def _existing_scf_potentials(controller: WorkspaceController) -> frozenset[Path]:
+    """Snapshot GUI history before starting a worker; never read the store from it."""
+    return frozenset(
+        record.potential_path for record in controller.result_store.results
+        if record.task_name == "scf" and record.potential_path is not None
+    )
+
+
+def _read_output(
+    file_path: str | Path,
+    parent: QWidget,
+    *,
+    known_scf_potentials: frozenset[Path],
+    on_success,
+    cached_loaded: LoadedResult | None = None,
+):
+    """Read result and optional SCF off-thread, then publish before Working closes."""
+    def read():
+        if cached_loaded is not None:
+            return cached_loaded, None
+        loaded = load_result_file(file_path)
+        companion = None
+        if loaded.potential_path not in known_scf_potentials:
+            try:
+                companion = load_companion_scf_result(loaded)
+            except Exception:  # noqa: BLE001 - companion history is best effort
+                pass
+        return loaded, companion
+
     try:
         return run_modal_task(
-            parent,
-            lambda: load_result_file(file_path),
+            parent, read,
             title="Loading Result",
             label="Parsing SPR-KKR output…",
+            on_success=lambda pair: on_success(*pair),
         )
-    except Exception as exc:  # noqa: BLE001 - backend readers vary
+    except Exception as exc:  # noqa: BLE001 - parser and adoption errors
         QMessageBox.critical(
             parent,
             "Load Error",
@@ -505,13 +596,8 @@ def _read_output(file_path: str | Path, parent: QWidget) -> LoadedResult | None:
         return None
 
 
-def _finish_output_load(
-    adoption: ResultAdoption,
-    recent_files: RecentFiles,
-    file_path: str | Path,
-    parent: QWidget,
-    *,
-    show_potential_warning: bool = True,
+def _remember_output_load(
+    adoption: ResultAdoption, recent_files: RecentFiles, file_path: str | Path,
 ) -> None:
     recent_files.remember_result(
         file_path,
@@ -519,26 +605,33 @@ def _finish_output_load(
             adoption.potential_path if adoption.potential_error is None else None
         ),
     )
+
+
+def _show_output_warnings(
+    adoption: ResultAdoption,
+    parent: QWidget,
+    *,
+    show_potential_warning: bool = True,
+) -> None:
     if show_potential_warning:
         _show_potential_warning(adoption, parent)
     _show_input_parameters_warning(adoption, parent)
 
 
-def _try_adopt_companion_scf(
-    controller: WorkspaceController,
-    loaded: LoadedResult,
+def _adopt_companion_scf(
+    controller: WorkspaceController, companion: LoadedResult | None,
 ) -> None:
-    """Import related SCF history if available; never block the selected output."""
+    """Adopt companion history on the GUI thread, at most once, without failing load."""
+    if companion is None:
+        return
     try:
         if any(
-            record.task_name == "scf" and record.potential_path == loaded.potential_path
+            record.task_name == "scf" and record.potential_path == companion.potential_path
             for record in controller.result_store.results
         ):
             return
-        companion = load_companion_scf_result(loaded)
-        if companion is not None:
-            controller.adopt_external_result(companion)
-    except Exception:  # noqa: BLE001 - this is strictly an optional import
+        controller.adopt_external_result(companion)
+    except Exception:  # noqa: BLE001 - optional import never blocks primary result
         pass
 
 
@@ -549,12 +642,21 @@ def load_output(
     parent: QWidget,
 ) -> bool:
     """Import an output into result history without changing the workspace."""
-    loaded = _read_output(file_path, parent)
-    if loaded is None:
+    def publish(loaded: LoadedResult, companion: LoadedResult | None):
+        _adopt_companion_scf(controller, companion)
+        adoption = controller.adopt_external_result(loaded, select_result=True)
+        _remember_output_load(adoption, recent_files, file_path)
+        return adoption
+
+    adoption = _read_output(
+        file_path, parent,
+        known_scf_potentials=_existing_scf_potentials(controller),
+        on_success=publish,
+        cached_loaded=_cached_output(controller, file_path),
+    )
+    if adoption is None:
         return False
-    _try_adopt_companion_scf(controller, loaded)
-    adoption = controller.adopt_external_result(loaded, select_result=True)
-    _finish_output_load(adoption, recent_files, file_path, parent)
+    _show_output_warnings(adoption, parent)
     return True
 
 
@@ -564,74 +666,89 @@ def continue_output(
     file_path: str | Path,
     parent: QWidget,
 ) -> bool:
-    """Import or reuse an output and make its reusable calculation state active."""
+    """Restore an existing output; finish workspace changes under Working."""
     structure_generation = controller.structure_generation
     directory_generation = controller.directory_generation
-    loaded = _read_output(file_path, parent)
-    if loaded is None:
-        return False
 
-    _try_adopt_companion_scf(controller, loaded)
-    adoption = controller.adopt_external_result(loaded, select_result=True)
-    record = adoption.record
-    if record is None:
-        return False
+    def publish(loaded: LoadedResult, companion: LoadedResult | None):
+        _adopt_companion_scf(controller, companion)
+        adoption = controller.adopt_external_result(loaded, select_result=True)
+        record = adoption.record
+        if record is None:
+            return adoption, False, ("missing_record", None)
 
-    state = controller.result_store.state_for_result(record)
-    if state is None:
-        if adoption.potential_error is not None:
-            message = (
-                "Cannot continue calculation because the potential could not be loaded:\n"
-                f"{adoption.potential_error}\n\n"
-                "The result was imported into history, but no reusable "
-                "calculation state could be reconstructed."
-            )
-        else:
-            message = (
-                "The result was imported into history, but no reusable "
-                "calculation state could be reconstructed from it."
-            )
-        QMessageBox.warning(parent, "Cannot Continue Calculation", message)
-        # The potential error is already included in the explanation above.
-        _finish_output_load(
-            adoption, recent_files, file_path, parent,
-            show_potential_warning=False,
-        )
-        return False
+        state = controller.result_store.state_for_result(record)
+        if state is None:
+            _remember_output_load(adoption, recent_files, file_path)
+            return adoption, False, ("missing_state", None)
 
-    if controller.state_id != state.id:
-        try:
-            change = controller.use_result_state(
-                record.id,
-                expected_structure_generation=structure_generation,
+        if controller.state_id != state.id:
+            try:
+                change = controller.use_result_state(
+                    record.id,
+                    expected_structure_generation=structure_generation,
+                    reusable_loaded=loaded,
+                )
+            except (ValueError, PotentialVersionChanged) as exc:
+                _remember_output_load(adoption, recent_files, file_path)
+                return adoption, False, ("restore_error", str(exc))
+            if change is not DocumentChange.APPLIED:
+                _remember_output_load(adoption, recent_files, file_path)
+                return adoption, False, ("document_change", change)
+
+        if loaded.directory is not None:
+            change = controller.change_directory(
+                loaded.directory,
+                expected_directory_generation=directory_generation,
             )
-        except (ValueError, PotentialVersionChanged) as exc:
+            if change is not DocumentChange.APPLIED:
+                _remember_output_load(adoption, recent_files, file_path)
+                return adoption, False, ("document_change", change)
+
+        # A restored file-backed structure is a saved baseline, not an edit.
+        controller.mark_structure_saved(controller.structure_generation)
+        _remember_output_load(adoption, recent_files, file_path)
+        return adoption, True, None
+
+    outcome = _read_output(
+        file_path, parent,
+        known_scf_potentials=_existing_scf_potentials(controller),
+        on_success=publish,
+        cached_loaded=_cached_output(controller, file_path),
+    )
+    if outcome is None:
+        return False
+    adoption, succeeded, problem = outcome
+    if problem is not None:
+        kind, detail = problem
+        if kind == "missing_state":
+            if adoption.potential_error is not None:
+                message = (
+                    "Cannot continue calculation because the potential could not be loaded:\n"
+                    f"{adoption.potential_error}\n\n"
+                    "The result was imported into history, but no reusable "
+                    "calculation state could be reconstructed."
+                )
+            else:
+                message = (
+                    "The result was imported into history, but no reusable "
+                    "calculation state could be reconstructed from it."
+                )
+            QMessageBox.warning(parent, "Cannot Continue Calculation", message)
+            _show_output_warnings(adoption, parent, show_potential_warning=False)
+            return False
+        if kind == "restore_error":
             QMessageBox.warning(
-                parent,
-                "Cannot Continue Calculation",
-                f"The selected result cannot be restored:\n{exc}",
+                parent, "Cannot Continue Calculation",
+                f"The selected result cannot be restored:\n{detail}",
             )
-            _finish_output_load(adoption, recent_files, file_path, parent)
-            return False
-        if not document_change_applied(parent, change):
-            _finish_output_load(adoption, recent_files, file_path, parent)
-            return False
-
-    if loaded.directory is not None and not document_change_applied(
-        parent,
-        controller.change_directory(
-            loaded.directory,
-            expected_directory_generation=directory_generation,
-        ),
-    ):
-        _finish_output_load(adoption, recent_files, file_path, parent)
+        elif kind == "document_change":
+            document_change_applied(parent, detail)
+        _show_output_warnings(adoption, parent)
         return False
-    # Continuing from an existing output restores a file-backed structure,
-    # not a new unsaved edit. Only commit its saved baseline once the entire
-    # continuation (including the working directory) succeeded.
-    controller.mark_structure_saved(controller.structure_generation)
-    _finish_output_load(adoption, recent_files, file_path, parent)
-    return True
+
+    _show_output_warnings(adoption, parent)
+    return succeeded
 
 
 def save_structure(

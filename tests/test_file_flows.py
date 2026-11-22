@@ -296,6 +296,7 @@ def test_host_load_cancel_or_cluster_file_preserves_current_cluster(
 
 def test_load_all_recent_results_reads_once_and_selects_latest(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    from contextlib import nullcontext
 
     latest = tmp_path / "new.out"
     earlier = tmp_path / "old.out"
@@ -313,6 +314,9 @@ def test_load_all_recent_results_reads_once_and_selects_latest(tmp_path, monkeyp
     class Controller:
         resultSelectionRequested = SimpleNamespace(emit=selected.append)
 
+        def batch_external_results(self):
+            return nullcontext()
+
         def adopt_external_result(self, result):
             return SimpleNamespace(
                 record=SimpleNamespace(id=result),
@@ -322,7 +326,7 @@ def test_load_all_recent_results_reads_once_and_selects_latest(tmp_path, monkeyp
                 potential_error=None,
             )
 
-    def load(path):
+    def load(path, *, cache=None):
         parsed.append(path)
         if path == broken:
             raise ValueError("invalid output")
@@ -331,7 +335,8 @@ def test_load_all_recent_results_reads_once_and_selects_latest(tmp_path, monkeyp
     calls = []
     def modal(parent, operation, **kwargs):
         calls.append(kwargs["title"])
-        return operation()
+        result = operation()
+        return kwargs["on_success"](result) if "on_success" in kwargs else result
 
     monkeypatch.setattr(file_flows, "load_result_file", load)
     monkeypatch.setattr(file_flows, "run_modal_task", modal)
@@ -378,8 +383,7 @@ def test_load_output_registers_reusable_potential_without_activating_it(
         directory=str(tmp_path),
         input_parameters=None,
     )
-    monkeypatch.setattr(file_flows, "_read_output", lambda *_args: loaded)
-    monkeypatch.setattr(file_flows, "_try_adopt_companion_scf", lambda *_args: None)
+    monkeypatch.setattr(file_flows, "load_result_file", lambda *_args: loaded)
 
     original_atoms = Atoms("Cu", cell=(3, 3, 3), pbc=True)
     controller = WorkspaceController(WorkspaceState(atoms=original_atoms))
@@ -414,8 +418,7 @@ def test_load_output_does_not_remember_unreadable_potential(tmp_path, monkeypatc
         directory=str(tmp_path),
         input_parameters=None,
     )
-    monkeypatch.setattr(file_flows, "_read_output", lambda *_args: loaded)
-    monkeypatch.setattr(file_flows, "_try_adopt_companion_scf", lambda *_args: None)
+    monkeypatch.setattr(file_flows, "load_result_file", lambda *_args: loaded)
     warnings = []
     monkeypatch.setattr(
         file_flows.QMessageBox, "warning",
@@ -438,10 +441,11 @@ def test_directory_import_adds_only_successfully_loaded_potentials(
 
     output_a, output_b = tmp_path / "a.out", tmp_path / "b.out"
     potential_a, potential_b = tmp_path / "a.pot_new", tmp_path / "b.clu"
-    for path in (output_a, output_b, potential_a):
+    for path in (output_a, output_b, potential_a, tmp_path / "ignored.log",
+                 tmp_path / "ignored.txt"):
         path.touch()
 
-    def load(path):
+    def load(path, *, cache=None):
         good = path == output_a
         return LoadedResult(
             result=SimpleNamespace(
@@ -457,7 +461,10 @@ def test_directory_import_adds_only_successfully_loaded_potentials(
 
     monkeypatch.setattr(file_flows, "load_result_file", load)
     monkeypatch.setattr(
-        file_flows, "run_modal_task", lambda _parent, operation, **_kw: operation(),
+        file_flows, "run_modal_task",
+        lambda _parent, operation, **kw: (
+            kw["on_success"](operation()) if "on_success" in kw else operation()
+        ),
     )
     monkeypatch.setattr(
         file_flows.QMessageBox, "information", lambda *_args: None,
@@ -475,4 +482,98 @@ def test_directory_import_adds_only_successfully_loaded_potentials(
         str(output_b.resolve()), str(output_a.resolve()),
     )
     assert history.last_kind == "output"
-    assert len(changed) == 2
+    assert len(changed) == 1
+
+
+def test_reopening_unchanged_result_reuses_parsed_output(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ase2sprkkr_gui.gui.application.result_loading import LoadedResult
+
+    output = tmp_path / "Fe_SCF.out"
+    potential = tmp_path / "Fe.pot_new"
+    output.write_text("SCF stdout")
+    potential.write_text("potential bytes")
+    loaded = LoadedResult(
+        result=SimpleNamespace(
+            task_name="scf", produces_potential=True, output_values={},
+        ),
+        output_path=output, potential_path=potential,
+        atoms=Atoms("Fe", cell=(3, 3, 3), pbc=True),
+        potential_error=None, directory=str(tmp_path),
+    )
+    reads = []
+    monkeypatch.setattr(
+        file_flows, "load_result_file",
+        lambda path: reads.append(path) or loaded,
+    )
+    controller = WorkspaceController()
+    history = RecentFiles(tmp_path / "recent.json")
+    changed = []
+    controller.resultChanged.connect(changed.append)
+
+    assert file_flows.load_output(controller, history, output, None)
+    first_id = controller.result_store.results[0].id
+    assert file_flows.load_output(controller, history, output, None)
+    assert reads == [output]
+    assert len(changed) == 1
+    assert len(controller.result_store.results) == 1
+    assert controller.result_store.results[0].id == first_id
+
+    # A changed potential must not be trusted from the historical cache.
+    potential.write_text("different potential bytes")
+    assert file_flows.load_output(controller, history, output, None)
+    assert reads == [output, output]
+
+
+def test_directory_import_keeps_colliding_scf_outputs_without_false_pot_provenance(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from ase2sprkkr_gui.gui.application.result_loading import LoadedResult
+
+    outputs = (tmp_path / "one.out", tmp_path / "two.out")
+    common = tmp_path / "shared.pot_new"
+    import os
+
+    for path in outputs:
+        path.write_text(path.stem)
+    os.utime(outputs[0], ns=(1_000_000_000, 1_000_000_000))
+    os.utime(outputs[1], ns=(2_000_000_000, 2_000_000_000))
+    common.write_text("present-day potential")
+    warnings = []
+
+    def load(path, *, cache=None):
+        return LoadedResult(
+            result=SimpleNamespace(
+                task_name="scf", produces_potential=True, output_values={},
+            ),
+            output_path=path,
+            potential_path=common,
+            atoms=Atoms("Fe", cell=(3, 3, 3), pbc=True),
+            potential_error=None,
+            directory=str(tmp_path),
+        )
+
+    monkeypatch.setattr(file_flows, "load_result_file", load)
+    monkeypatch.setattr(
+        file_flows, "run_modal_task",
+        lambda _parent, operation, **kw: kw["on_success"](operation()),
+    )
+    monkeypatch.setattr(
+        file_flows.QMessageBox, "warning",
+        lambda _parent, _title, detail: warnings.append(detail),
+    )
+    controller = WorkspaceController()
+    history = RecentFiles(tmp_path / "recent.json")
+
+    assert file_flows.load_output_directory(controller, history, tmp_path, None) == outputs
+    assert len(controller.result_store.results) == 2
+    records = controller.result_store.results  # newest result first
+    assert records[0].output_path == outputs[1].resolve()
+    assert controller.result_store.state_for_result(records[0]) is not None
+    assert records[1].output_path == outputs[0].resolve()
+    assert controller.result_store.state_for_result(records[1]) is None
+    assert history.paths("structure") == (str(common.resolve()),)
+    assert len(warnings) == 1
+    assert "one.out" in warnings[0]
+    assert "two.out" not in warnings[0]
