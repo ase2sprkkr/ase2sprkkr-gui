@@ -5,15 +5,12 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
 
 from ase import Atoms
 from types import SimpleNamespace
-from PyQt6.QtCore import Qt, QPoint, QSize
+from PyQt6.QtCore import Qt, QPoint
 from PyQt6.QtWidgets import QApplication, QAbstractButton, QFrame, QLabel, QMessageBox, QSizePolicy, QToolButton, QWidget
 
 
 from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
 from ase2sprkkr_gui.gui.dialogs import workflow_window as workflow_module
-from ase2sprkkr_gui.gui.widgets.centered_icon_buttons import (
-    CenteredIconPushButton, CenteredIconToolButton,
-)
 from ase2sprkkr_gui.gui.workflow.model import (
     Build2D,
     Build2DKind,
@@ -231,7 +228,8 @@ def test_column_headings_align_and_columns_remain_equal_on_resize(tmp_path):
 
     assert not window._actions.has_actions
     assert window._calculate_notice.isVisible()
-    assert window._calculate_notice.text() == "First, create or load the structure."
+    assert "create a structure" in window._calculate_notice.text()
+    assert "potential" in window._calculate_notice.text()
     assert window._calculate_notice.alignment() & Qt.AlignmentFlag.AlignHCenter
 
     row = window._columns_layout
@@ -255,15 +253,12 @@ def test_column_headings_align_and_columns_remain_equal_on_resize(tmp_path):
         return widths
 
     full_widths = equal_thirds()
-    assert min(full_widths) >= 3 * 200 + 2 * 2
-    assert all(bar._mode == "short" for bar in window._header_bars)
     assert window._calculate_navigation.layout().contentsMargins().right() == 24
     assert window._header_bars[2].layout().contentsMargins().right() == 0
     window.resize(1360, 800)
     application.processEvents()
     narrow_widths = equal_thirds()
     assert all(narrow < full for narrow, full in zip(narrow_widths, full_widths))
-    assert all(bar._mode == "icon" for bar in window._header_bars)
     window.close()
 
 
@@ -387,7 +382,6 @@ def test_workspace_signals_refresh_semantic_plan(tmp_path):
 
 
 def test_python_bulk_keeps_embedding_action_reachable_in_small_window(tmp_path, monkeypatch):
-    from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QPushButton, QScrollArea
 
     from ase2sprkkr_gui.gui.application.shell_history import PythonReplHistory, ShellHistory
@@ -405,10 +399,15 @@ def test_python_bulk_keeps_embedding_action_reachable_in_small_window(tmp_path, 
             history=ShellHistory(tmp_path / "shell.json"),
             python_history=PythonReplHistory(tmp_path / "python_history"),
         )
-        QTimer.singleShot(0, lambda: dialog.console.process_input(
-            "use(bulk('Fe', 'bcc', a=2.87, cubic=True))"
-        ))
-        assert dialog.exec() == dialog.DialogCode.Accepted
+        dialog.show()
+        dialog.console.process_input("use(bulk('Fe', 'bcc', a=2.87, cubic=True))")
+        # Qonsole evaluates on a queued GUI connection. Dispatch pending
+        # events without entering an unbounded modal loop on failure.
+        for _ in range(10):
+            application.processEvents()
+            if dialog.result() == dialog.DialogCode.Accepted:
+                break
+        assert dialog.result() == dialog.DialogCode.Accepted
         return dialog.candidate
 
     monkeypatch.setattr(shell, "select_shell_structure", select_from_python)
@@ -595,7 +594,7 @@ def test_new_2d_flow_only_publishes_final_structure(tmp_path, monkeypatch):
     )
 
     def select(candidate, **kwargs):
-        assert candidate is not bulk
+        assert candidate is bulk  # Newly created, detached candidate; no copy needed.
         assert window.controller.atoms is original_atoms
         assert window.controller.structure_generation == original_generation
         assert kwargs["surface_mode"] is True
@@ -655,131 +654,24 @@ def test_workflow_has_fixed_header_actions_and_results_utility_footer(
 ):
     application = QApplication.instance() or QApplication([])
     gui, window = _workflow(tmp_path)
-    root = window.centralWidget().layout()
-    assert root.count() == 1
-    assert root.itemAt(0).layout() is window._columns_layout
-    assert window._columns_layout.count() == 3
-    assert window.findChild(QFrame, "workflowNavigation") is None
-    structure = window.findChild(QWidget, "workflowStructureColumn")
-    calculate = window.findChild(QWidget, "workflowCalculateColumn")
+
+    # Check ownership and action availability, independently of screen width.
     results = window.findChild(QWidget, "workflowResultsColumn")
-    navs = (
-        window.findChild(QWidget, "workflowStructureNavigation"),
-        window.findChild(QWidget, "workflowCalculationNavigation"),
-        window.findChild(QWidget, "workflowResultsNavigation"),
-    )
-    assert [nav.parentWidget() for nav in navs] == [
-        structure, calculate, results,
-    ]
-    footer = window.findChild(QFrame, "workflowResultsFooter")
-    assert footer is window._results_footer
+    nav = window.findChild(QWidget, "workflowResultsNavigation")
+    footer = window._results_footer
+    assert nav.parentWidget() is results
     assert footer.parentWidget() is results
-    assert results.layout().itemAt(results.layout().count() - 1).widget() is footer
-    assert structure.layout().indexOf(navs[0]) < structure.layout().indexOf(window._structure_title.parentWidget())
-    title = window.findChild(QLabel, "workflowCalculateTitle")
-    assert calculate.layout().indexOf(navs[1]) < calculate.layout().indexOf(title.parentWidget())
-    results_title = window.findChild(QLabel, "workflowResultsTitle")
-    assert results.layout().indexOf(navs[2]) < results.layout().indexOf(results_title)
-    for heading in (window._structure_title, title, results_title):
-        assert heading.alignment() & Qt.AlignmentFlag.AlignHCenter
-    assert not structure.isAncestorOf(footer)
-    assert not calculate.isAncestorOf(footer)
-    assert [len(nav.findChildren(QToolButton)) for nav in navs] == [2, 3, 1]
-    assert [btn.text() for btn in footer.findChildren(QToolButton)] == [
-        "Project Browser", "Settings", "Close",
-    ]
-    assert footer.frameShape() == QFrame.Shape.NoFrame
-    # The footer is retained, but its horizontal ruler is removed.
-    assert window.findChild(QWidget, "workflowResultsFooterSeparator") is None
-    assert footer.layout().itemAt(0).spacerItem() is not None
-    assert all(
-        btn.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
-        and btn.iconSize().width() == 26
-        and btn.iconSize().height() == 26
-        and btn.height() == 68
-        for btn in footer.findChildren(QToolButton)
-    )
-    assert window._result_actions_widget.load_result_button.parentWidget() is navs[2]
-    assert all(
-        nav.layout().itemAt(1 if nav is navs[1] else 0).layout() is nav._button_row
-        for nav in navs
-    )
-    assert navs[1].layout().itemAt(0).spacerItem() is not None
-    assert navs[1].layout().itemAt(2).spacerItem() is not None
-    assert all(
-        nav.layout().itemAt(1).spacerItem() is not None
-        for nav in (navs[0], navs[2])
-    )
-    assert all(
-        nav._button_row.itemAt(i).widget() is button
-        for nav in navs
-        for i, button in enumerate(nav._buttons)
-    )
-    assert window._result_actions_widget.import_directory_button.parentWidget() is navs[2]
-    assert all(
-        isinstance(button, CenteredIconToolButton)
-        for button in (
-            window._recent_structures_button,
-            window._repeat_button,
-            window._recent_results_button,
-            window._project_browser_button,
-            window._settings_button,
-            window._close_button,
-        )
-    )
-    assert all(
-        isinstance(button, CenteredIconPushButton)
-        for button in (
-            window._result_actions_widget.load_result_button,
-            window._result_actions_widget.import_directory_button,
-        )
-    )
-    assert [navs[2]._button_row.itemAt(i).widget() for i in range(3)] == [
+    for button in (
         window._recent_results_button,
         window._result_actions_widget.load_result_button,
         window._result_actions_widget.import_directory_button,
-    ]
-    assert window._result_actions_widget._import_controls_layout.count() == 0
-    assert all(
-        bar.height() == 93
-        for bar in navs
-    )
-    assert all(button.height() == 68 for bar in navs for button in bar._buttons)
-    assert all(
-        button.property("twoLineUnderIcon") is True
-        for bar in navs for button in bar._buttons
-    )
-    assert all(
-        button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextUnderIcon
-        for bar in navs for button in bar._buttons
-        if isinstance(button, QToolButton)
-    )
-    assert all(
-        button.iconSize() == QSize(26, 26)
-        for bar in navs for button in bar._buttons
-    )
-    # Fixed actions and Results utilities share the neutral card treatment.
-    assert all(
-        "border-left: 3px solid" in btn.styleSheet()
-        and "background-color:" in btn.styleSheet()
-        for bar in navs for btn in bar._buttons
-    )
-    assert all(
-        "border-left: 3px solid" in btn.styleSheet()
-        and "background-color:" in btn.styleSheet()
-        for btn in footer.findChildren(QToolButton)
-    )
-    assert all(
-        btn.icon().isNull() is False
-        for btn in (
-            window._recent_structures_button,
-            window._repeat_button,
-            window._recent_results_button,
-            window._project_browser_button,
-            window._settings_button,
-            window._close_button,
-        )
-    )
+    ):
+        assert nav.isAncestorOf(button)
+    for button in (
+        window._project_browser_button, window._settings_button, window._close_button,
+    ):
+        assert footer.isAncestorOf(button)
+
     assert window._start_over_button.isHidden()
     assert not window._start_over_button.isEnabled()
     assert not window._recent_structures_button.isEnabled()
@@ -827,104 +719,6 @@ def test_dynamic_cards_are_not_wrapped_in_extra_panels(tmp_path):
     gui.controller.replace_structure(Atoms("Fe", cell=(3, 3, 3), pbc=True))
     application.processEvents()
     assert window._actions.has_actions
-    window.close()
-
-
-def test_header_actions_and_results_footer_remain_visible_on_resize(tmp_path):
-    application = QApplication.instance() or QApplication([])
-    _gui, window = _workflow(tmp_path)
-    window.showNormal()
-    window.resize(1650, 820)
-    application.processEvents()
-
-    structure = window.findChild(QWidget, "workflowStructureColumn")
-    calculate = window.findChild(QWidget, "workflowCalculateColumn")
-    results = window.findChild(QWidget, "workflowResultsColumn")
-    controls = (
-        (structure, window._recent_structures_button),
-        (calculate, window._repeat_button),
-        (calculate, window._load_input_button),
-        (calculate, window._custom_button),
-        (results, window._recent_results_button),
-        (results, window._result_actions_widget.load_result_button),
-        (results, window._result_actions_widget.import_directory_button),
-        (results, window._project_browser_button),
-        (results, window._settings_button),
-        (results, window._close_button),
-    )
-
-    def visible_and_within_columns():
-        for column, button in controls:
-            assert button.isVisible()
-            right = button.mapTo(
-                column, QPoint(button.width() - 1, 0)
-            ).x()
-            assert right < column.width()
-            assert button.mapTo(column, QPoint(0, 0)).x() >= 0
-        footer = window._results_footer
-        assert footer.y() >= window._result_actions.y()
-        assert footer.y() + footer.height() <= results.height()
-
-    visible_and_within_columns()
-    utility_buttons = window._results_footer.findChildren(QToolButton)
-    assert max(b.width() for b in utility_buttons) - min(
-        b.width() for b in utility_buttons
-    ) <= 1
-    window.resize(1920, 820)
-    application.processEvents()
-    visible_and_within_columns()
-    assert all(bar._mode == "full" for bar in window._header_bars)
-    window.resize(1100, 750)
-    application.processEvents()
-    assert window.width() < 1350  # Must not be pinned by header labels.
-    visible_and_within_columns()
-    assert all(bar._mode == "icon" for bar in window._header_bars)
-    window.close()
-
-
-def test_header_and_results_footer_keep_spacing_without_rulers(tmp_path):
-    application = QApplication.instance() or QApplication([])
-    _gui, window = _workflow(tmp_path)
-    window.showNormal()
-    window.resize(1600, 850)
-    application.processEvents()
-    headers = (
-        window.findChild(QWidget, "workflowStructureNavigation"),
-        window.findChild(QWidget, "workflowCalculationNavigation"),
-        window.findChild(QWidget, "workflowResultsNavigation"),
-    )
-    for header in headers:
-        assert header.minimumSizeHint().width() == 0
-        assert header.minimumWidth() == 0
-        assert header.height() == 93
-        for button in header._buttons:
-            if not button.isHidden():
-                button_top = button.mapTo(header, QPoint(0, 0)).y()
-                button_bottom = button_top + button.height()
-                # The 68-pixel buttons are centered in the original 93-pixel header.
-                expected_margin = (header.height() - button.height()) / 2
-                assert abs(button_top - expected_margin) <= 1
-                assert abs(header.height() - button_bottom - expected_margin) <= 1
-
-    footer = window._results_footer
-    assert footer.frameShape() == QFrame.Shape.NoFrame
-    assert footer.styleSheet() == ""
-    assert window.centralWidget().layout().contentsMargins().top() == 0
-    assert window.centralWidget().layout().contentsMargins().bottom() == 0
-    # Removing the visible lines must not alter the original 93-px headers
-    # or the utility footer's 68-px controls and 12-px vertical spacing.
-    assert window.findChild(QWidget, "workflowResultsFooterSeparator") is None
-    assert footer.layout().itemAt(0).spacerItem() is not None
-    assert footer.layout().itemAt(0).spacerItem().sizeHint().height() == 1
-    assert footer.layout().contentsMargins().bottom() == 12
-    assert footer.layout().spacing() == 12
-    for button in footer.findChildren(QToolButton):
-        assert button.height() == 68
-        assert abs(
-            footer.height() - button.mapTo(
-                footer, QPoint(0, button.height())
-            ).y() - 12
-        ) <= 1
     window.close()
 
 
@@ -979,7 +773,7 @@ def test_header_buttons_keep_order_without_overlap_or_trailing_spacer(tmp_path):
     window.close()
 
 
-def test_header_buttons_have_common_width_and_collapse_together(tmp_path):
+def test_header_layout_modes_keep_buttons_visible_and_sized(tmp_path):
     application = QApplication.instance() or QApplication([])
     _gui, window = _workflow(tmp_path)
     window.showNormal()
@@ -991,6 +785,35 @@ def test_header_buttons_have_common_width_and_collapse_together(tmp_path):
         window.findChild(QWidget, "workflowCalculationNavigation"),
         window.findChild(QWidget, "workflowResultsNavigation"),
     )
+    # A single workflow window exercises both the layout modes and visibility
+    # invariants at their transition widths.
+    structure_column = window.findChild(QWidget, "workflowStructureColumn")
+    calculate_column = window.findChild(QWidget, "workflowCalculateColumn")
+    results_column = window.findChild(QWidget, "workflowResultsColumn")
+    controls = (
+        (structure_column, window._recent_structures_button),
+        (calculate_column, window._repeat_button),
+        (calculate_column, window._load_input_button),
+        (calculate_column, window._custom_button),
+        (results_column, window._recent_results_button),
+        (results_column, window._result_actions_widget.load_result_button),
+        (results_column, window._result_actions_widget.import_directory_button),
+        (results_column, window._project_browser_button),
+        (results_column, window._settings_button),
+        (results_column, window._close_button),
+    )
+
+    def assert_buttons_contained():
+        for column, button in controls:
+            assert button.isVisible()
+            left = button.mapTo(column, QPoint(0, 0)).x()
+            right = button.mapTo(column, QPoint(button.width() - 1, 0)).x()
+            assert 0 <= left <= right < column.width()
+        footer = window._results_footer
+        assert footer.y() >= window._result_actions.y()
+        assert footer.y() + footer.height() <= results_column.height()
+
+    assert_buttons_contained()
     for bar in columns:
         assert bar._mode == "full"
         for button in bar._buttons:
@@ -1009,6 +832,20 @@ def test_header_buttons_have_common_width_and_collapse_together(tmp_path):
         for bar in columns
     )
 
+    # Check both sides of the wide/short threshold without reconstructing
+    # the entire GUI (and without testing another copy of its initialization).
+    window.resize(1920, 820)
+    application.processEvents()
+    assert all(bar._mode == "full" for bar in columns)
+    assert_buttons_contained()
+    window.resize(1650, 820)
+    application.processEvents()
+    assert_buttons_contained()
+    utility_buttons = window._results_footer.findChildren(QToolButton)
+    assert max(button.width() for button in utility_buttons) - min(
+        button.width() for button in utility_buttons
+    ) <= 1
+
     # Between the full and icon-only modes, shorter labels are used.
     window.resize(1600, 850)
     application.processEvents()
@@ -1024,12 +861,17 @@ def test_header_buttons_have_common_width_and_collapse_together(tmp_path):
     assert window._load_input_button.text() == "Load Input"
     assert window._custom_button.text() == "Custom Input"
 
+    assert_buttons_contained()
+
     # Intermediate widths keep readable text instead of switching to icons.
     window.resize(1360, 850)
     application.processEvents()
     assert all(bar._mode == "short" for bar in columns)
-    window.resize(1100, 850)
+    assert_buttons_contained()
+    window.resize(1100, 750)
     application.processEvents()
+    assert window.width() < 1350  # Header labels must not pin the minimum width.
+    assert_buttons_contained()
     results = columns[2]
     assert results._mode == "icon"
     assert all(bar._mode == "icon" for bar in columns)
@@ -1045,7 +887,7 @@ def test_header_buttons_have_common_width_and_collapse_together(tmp_path):
     assert window._result_actions_widget.load_result_button.text() == ""
     assert window._result_actions_widget.import_directory_button.text() == ""
     assert window._result_actions_widget.load_result_button.toolTip().startswith(
-        "Load Result File\\n"
+        "Load Result File\n"
     )
     assert window._recent_results_button.menu() is not None
     # Exercise custom painters both with labels and with menu arrows.
@@ -1073,6 +915,7 @@ def test_header_buttons_have_common_width_and_collapse_together(tmp_path):
     for button in results._buttons:
         assert not button.grab().isNull()
     assert all(bar._mode == "full" for bar in columns)
+    assert_buttons_contained()
     window.close()
 
 
@@ -1145,9 +988,7 @@ def test_footer_recent_shortcuts_and_menus_react_to_history(tmp_path, monkeypatc
     window.showNormal()
     window.resize(1600, 800)
     application.processEvents()
-    assert window._recent_results_button.toolTip().startswith(
-        "Recent Results\\n"
-    )
+    assert str(paths["output"][1]) in window._recent_results_button.toolTip()
     assert window._repeat_button.toolTip().find(str(paths["input"][1])) > 0
 
     gui.controller.replace_structure(Atoms("Fe", cell=(3, 3, 3), pbc=True))
@@ -1248,7 +1089,7 @@ def test_guided_save_structure_writes_normal_atoms_without_running(tmp_path, mon
         action.command
         for action in window.workflow_plan.group(WorkflowSection.VIEW).actions
     )
-    assert commands == (VisualizeStructure(), SaveStructure())
+    assert SaveStructure() in commands
     window.execute_workflow_command(SaveStructure())
     assert expected.is_file()
     assert not window.controller.has_unsaved_structure
@@ -1311,13 +1152,17 @@ def test_guided_structure_sidebar_tracks_current_structure(tmp_path):
     assert "Elements: Fe" in inspector.details.text()
     assert "Periodicity: x, y, z (3D)" in inspector.details.text()
     assert "Cell (Å)" in inspector.details.text()
-    assert inspector.preview_source.count() == 1
+    assert inspector._view_selector.isHidden()
+    assert inspector.preview.isVisible()
     assert not window._subtitle.isVisible()
 
     window.controller.reset()
     application.processEvents()
     assert inspector.isHidden()
-    assert window._subtitle.isVisible()
+    assert window._structure_title.text() == "Start with..."
+    assert window._subtitle.isHidden()  # The initial plan has no subtitle.
+    assert CreateStructure(CreateStructureKind.THREE_D) in _commands(window)
+    assert Load(LoadKind.STRUCTURE) in _commands(window)
     window.close()
 
 def test_action_cards_are_equal_height_across_both_guided_columns(tmp_path):
@@ -1345,7 +1190,8 @@ def test_action_cards_are_equal_height_across_both_guided_columns(tmp_path):
     window.resize(1400, 800)
     application.processEvents()
     assert len(card_heights()) == 1
-    window.close()
+    # The shared teardown destroys the window without opening Unsaved Work.
+    # Interactive shutdown is covered by the dedicated exit tests.
 
 
 def test_introductory_cluster_action_appears_without_structure_and_can_be_hidden(

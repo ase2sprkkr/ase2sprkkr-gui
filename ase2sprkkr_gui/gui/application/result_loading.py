@@ -5,8 +5,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ase2sprkkr import Potential, TaskResult
-from ase2sprkkr.outputs import FileAttribution, ResultLoader
+from ase2sprkkr import FileAttribution, Potential, ResultLoader, TaskResult
 from ase2sprkkr.outputs.file_provenance import result_file_manifest, result_file_version
 from ase2sprkkr.potentials.potentials import PotentialFileChanged
 
@@ -68,6 +67,9 @@ class LoadedResult:
     source_versions: tuple[PotentialFileVersion, ...] = ()
     # Cheap, pre-parser stdout fingerprint used to reject concurrent rewrites.
     parsed_output_version: PotentialFileVersion | None = None
+    # The GUI's existing result record, when atoms were deliberately omitted
+    # because its captured structure state can be reused without re-parsing.
+    cached_record_id: int | None = None
 
 
 class ResultImportCache:
@@ -94,7 +96,12 @@ class ResultImportCache:
             and previous.is_current()
         ):
             return previous
-        version = PotentialFileVersion.capture(path, require_digest=require_digest)
+        # Capture through the same observation owner as ResultLoader. A fresh
+        # version must invalidate any inconsistent cached stat, otherwise the
+        # loader could reuse atoms from a different version of this path.
+        version = self.loader.file_operations.capture_version(
+            path, require_digest=require_digest, refresh=True,
+        )
         self._versions[path] = version
         return version
 
@@ -139,7 +146,7 @@ def load_potential_atoms(file_path: str | Path, *, embedding_host=None) -> Any:
             raise ValueError(
                 f"Embedded cluster {path} requires a host SPR-KKR Potential"
             )
-        from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
+        from ase2sprkkr import ClusterPotential
         potential = ClusterPotential.from_file(path, host=embedding_host)
     else:
         potential = Potential.from_file(str(path), check_file_unchanged=True)

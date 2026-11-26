@@ -11,8 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ase.io import read as ase_read
-from ase.io.formats import ioformats
+from ase2sprkkr_gui.ase.io import read as ase_read
 from PyQt6.QtWidgets import QFileDialog, QMessageBox, QWidget
 
 from ase2sprkkr_gui.gui.dialogs.structures.database import select_structure_prototype
@@ -36,6 +35,8 @@ class StructureCandidate:
 
 def structure_open_filter() -> str:
     """Return the ASE-backed file filter used for loading structures."""
+    from ase.io.formats import ioformats
+
     extensions = sorted(
         f"*.{extension}"
         for file_format in ioformats.values()
@@ -68,8 +69,11 @@ def load_structure_candidate(
     """Load a detached structure and present reader failures at the UI boundary."""
     path = Path(file_path).resolve()
     read = reader or ase_read
+    publishing = False
 
     def prepare_candidate(atoms):
+        nonlocal publishing
+        publishing = True
         candidate = StructureCandidate(atoms=atoms, source_path=path)
         if on_loaded is not None:
             on_loaded(candidate)
@@ -84,6 +88,8 @@ def load_structure_candidate(
             on_success=prepare_candidate,
         )
     except Exception as exc:  # noqa: BLE001 - ASE/backend readers vary
+        if publishing:
+            raise
         QMessageBox.critical(
             parent,
             "Load Error",

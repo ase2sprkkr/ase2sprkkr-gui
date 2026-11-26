@@ -355,7 +355,7 @@ class WorkspaceController(QObject):
         # the cluster sites still carry a full set of radial data. Attach an
         # explicit START ClusterPotential rather than allowing the atom data
         # to be misinterpreted as an already converged cluster.
-        from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
+        from ase2sprkkr import ClusterPotential
 
         updated._potential = None
         updated.info["sprkkr_embedding_scf_status"] = "START"
@@ -898,6 +898,7 @@ class WorkspaceController(QObject):
             persistent_ref=loaded.persistent_ref,
             source_versions=loaded.source_versions,
             parsed_potential_version=loaded.parsed_potential_version,
+            cached_record_id=loaded.cached_record_id,
         )
         self._notify_external_result(
             loaded.result if len(self._results) != previous_count else None,

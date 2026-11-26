@@ -8,9 +8,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from ase.io import read as ase_read
-from ase.io import write as ase_write
-from ase.io.formats import ioformats
+from ase2sprkkr_gui.ase.io import read as ase_read, write as ase_write
 from ase2sprkkr import InputParameters, PeriodicPotential, Potential
 from PyQt6.QtWidgets import QFileDialog, QMessageBox, QWidget
 
@@ -175,7 +173,7 @@ def load_embedded_cluster(
         # A hostless native CLUPOT can be parsed, displayed and retained,
         # but must never be converted into editable embedded Atoms.
         try:
-            from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
+            from ase2sprkkr import ClusterPotential
 
             potential = run_modal_task(
                 parent, lambda: ClusterPotential.from_file(path),
@@ -211,7 +209,7 @@ def load_embedded_cluster(
             QMessageBox.critical(parent, "Host Potential Load Error", str(exc))
             return False
     try:
-        from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
+        from ase2sprkkr import ClusterPotential
         def read_cluster():
             potential = ClusterPotential.from_file(path, host=host)
             return potential.atoms, potential.host_geometry_warning()
@@ -286,7 +284,11 @@ def load_input_parameters(
     input_generation = controller.input_parameters_generation
     directory_generation = controller.directory_generation
     path = Path(file_path).resolve()
+    publishing = False
+
     def apply_loaded_parameters(parameters):
+        nonlocal publishing
+        publishing = True
         change = controller.replace_input_parameters(
             parameters,
             directory=str(path.parent),
@@ -308,6 +310,8 @@ def load_input_parameters(
             on_success=apply_loaded_parameters,
         )
     except Exception as exc:  # noqa: BLE001 - parser errors are presented
+        if publishing:
+            raise
         QMessageBox.critical(
             parent,
             "Load Error",
@@ -547,6 +551,10 @@ def _cached_output(
         directory=record.directory,
         input_parameters=record.input_parameters,
         persistent_ref=record.persistent_ref,
+        # Revalidate the same stdout version at publication time: a cache hit
+        # must never adopt new bytes written between lookup and GUI signals.
+        parsed_output_version=record.output_version,
+        cached_record_id=record.id,
     )
 
 
@@ -583,14 +591,23 @@ def _read_output(
                 pass
         return loaded, companion
 
+    publishing = False
+
+    def publish(pair):
+        nonlocal publishing
+        publishing = True
+        return on_success(*pair)
+
     try:
         return run_modal_task(
             parent, read,
             title="Loading Result",
             label="Parsing SPR-KKR output…",
-            on_success=lambda pair: on_success(*pair),
+            on_success=publish,
         )
-    except Exception as exc:  # noqa: BLE001 - parser and adoption errors
+    except Exception as exc:  # noqa: BLE001 - parser errors are presented
+        if publishing:
+            raise
         QMessageBox.critical(
             parent,
             "Load Error",
@@ -767,6 +784,8 @@ def save_structure(
     # save_embedded_cluster diagnoses a missing host rather than losing data.
     if "sprkkr_embedding" in getattr(atoms, "arrays", {}):
         return save_embedded_cluster(controller, recent_files, parent)
+    from ase.io.formats import ioformats
+
     generation = controller.structure_generation
     formats = {
         " ".join(f"*.{ext}" for ext in file_format.extensions): file_format.name
@@ -848,7 +867,7 @@ def save_embedded_cluster(
         if response != QMessageBox.StandardButton.Yes:
             return False
     try:
-        from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
+        from ase2sprkkr import ClusterPotential
 
         host_potential = (
             source_host if isinstance(source_host, Potential)
