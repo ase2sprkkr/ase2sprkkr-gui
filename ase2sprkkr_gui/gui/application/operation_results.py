@@ -14,7 +14,6 @@ class EmptySpheresCount:
     name: ClassVar[str] = "empty_spheres"
     display_name: ClassVar[str] = "Empty spheres found"
     info: ClassVar[str] = "Number of empty spheres found by the empty-sphere search."
-    show_in_summary: ClassVar[bool] = True
 
     def value_label(self) -> str:
         return str(self.count)
@@ -36,3 +35,9 @@ class EmptySpheresResult:
     @property
     def output_values(self) -> dict[str, EmptySpheresCount]:
         return {"empty_spheres": EmptySpheresCount(self.found)}
+
+
+    @property
+    def result_values(self) -> dict[str, EmptySpheresCount]:
+        """No standalone scientific result files for this GUI operation."""
+        return {}

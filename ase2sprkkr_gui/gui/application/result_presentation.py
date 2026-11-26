@@ -6,6 +6,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ase2sprkkr import TaskResult
+from ase2sprkkr.outputs import OutputOnlyResult
+from ase2sprkkr.outputs.result_options import OutputFileOption
+
+from ase2sprkkr_gui.gui.application.operation_results import EmptySpheresCount
+
 from ase2sprkkr_gui.gui.application.result_action_policy import (
     ResultActionAvailability,
     result_action_availability,
@@ -30,7 +36,6 @@ class ResultValuePresentation:
     summary: str
     actions: tuple[str, ...] = ()
     warning: str | None = None
-    show_in_summary: bool = False
     always_visible: bool = False
 
 
@@ -82,11 +87,10 @@ class _MutableTreeNode:
 def _result_label(record: ResultRecord) -> str:
     result = record.result
     task = _TASK_LABELS.get(record.task_name, record.task_name.upper())
-    try:
-        output = getattr(result, "output_file", None)
-        output_name = Path(str(output)).name if output else ""
-    except Exception:  # noqa: BLE001 - optional presentation metadata
-        output_name = ""
+    output = record.output_path
+    if output is None and isinstance(result, TaskResult):
+        output = result.output_file
+    output_name = Path(str(output)).name if output else ""
     return " — ".join(part for part in (task, output_name) if part)
 
 
@@ -110,12 +114,10 @@ def _present_value(
     disable_actions: bool = False,
 ) -> ResultValuePresentation:
     try:
-        fallback_name = getattr(value, "name", key)
-        name = str(getattr(value, "display_name", fallback_name))
-        raw_info = getattr(value, "info", "")
+        name = str(value.display_name)
+        raw_info = value.info
         info = str(raw_info) if raw_info else ""
         summary = str(value.value_label())
-        show_in_summary = bool(getattr(value, "show_in_summary", False))
     except Exception as exc:
         logger.exception("Failed to display output value %r", key)
         return _error_value(f"{key}: unavailable", exc)
@@ -136,7 +138,6 @@ def _present_value(
             summary=summary,
             actions=(),
             warning="\n\n".join(part for part in (warning, action_warning) if part),
-            show_in_summary=show_in_summary,
             always_visible=True,
         )
 
@@ -149,7 +150,7 @@ def _present_value(
         summary=summary,
         actions=actions,
         warning=warning,
-        show_in_summary=show_in_summary,
+        always_visible=isinstance(value, (OutputFileOption, EmptySpheresCount)),
     )
 
 
@@ -171,10 +172,7 @@ def present_result(
         return None
 
     try:
-        # Fail closed for results without explicit scientific-result metadata.
-        # Falling back to output_values would expose SCF potentials, logs and
-        # other auxiliary files as user-facing result tabs.
-        values = getattr(result, "result_values", {}) if result_only else result.output_values
+        values = result.result_values if result_only else result.output_values
         items = list(values.items())
     except Exception as exc:
         logger.exception("Failed to load result output values")
@@ -188,11 +186,7 @@ def present_result(
     has_replaced_result_file = False
     has_unavailable_result_file = False
     for key, value in items:
-        try:
-            name = str(key)
-        except Exception:
-            logger.exception("Failed to read an output value name")
-            name = "<unknown output>"
+        name = str(key)
 
         resolved = resolve_result_value(store, record, name, value)
         has_replaced_result_file |= resolved.replaced
@@ -216,11 +210,10 @@ def present_result(
     elif has_unavailable_result_file:
         file_warning = "⚠ Some historical result files are no longer available."
 
-    parse_error = getattr(result, "parse_error", None)
-    if parse_error is not None:
+    if isinstance(result, OutputOnlyResult):
         warning = (
             "⚠ The calculation output could not be parsed completely: "
-            f"{parse_error}. Showing the captured output file only. "
+            f"{result.parse_error}. Showing the captured output file only. "
             "Scientific result actions are unavailable."
         )
         file_warning = "\n\n".join(part for part in (warning, file_warning) if part)
@@ -257,6 +250,44 @@ def present_result_record(
     return presentation
 
 
+def _imported_scf_source(store: ResultStore, record: ResultRecord, imported: tuple[ResultRecord, ...]) -> ResultRecord | None:
+    """Find a uniquely identifiable SCF source for an imported result.
+
+    Imported files have independent structure states: do not rewrite their
+    scientific provenance merely to group them in a history tree. A source
+    may be inferred for presentation only when both results still have
+    usable, current potential snapshots with identical content. Paths may
+    differ (e.g. a copied POTFIL), but ambiguous SCFs never become parents.
+    """
+    if not record.imported or record.task_name in {"scf", "empty_spheres"}:
+        return None
+    state = store.state_for_result(record)
+    version = state.potential_version if state is not None else None
+    if version is None or not version.available or not version.is_current():
+        return None
+
+    sources = []
+    for candidate in imported:
+        if candidate.id == record.id or candidate.task_name != "scf":
+            continue
+        if candidate.output_state_id is None:
+            continue
+        scf_state = store.state(candidate.output_state_id)
+        scf_version = scf_state.potential_version
+        if (
+            scf_version is None
+            or not scf_version.available
+            or scf_version.kind != version.kind
+            or scf_version.digest != version.digest
+            or scf_state.source_dependencies != state.source_dependencies
+            or not scf_version.is_current()
+        ):
+            continue
+        sources.append(candidate)
+        if len(sources) > 1:
+            return None
+    return sources[0] if sources else None
+
 def present_result_tree(
     store: ResultStore,
     *,
@@ -283,7 +314,7 @@ def present_result_tree(
                 _result_label(record), result_id=record.id,
             )
         for record in imported:
-            source = store.imported_scf_source(record)
+            source = _imported_scf_source(store, record, imported)
             parent = result_nodes.get(source.id) if source is not None else None
             (parent.children if parent is not None else directory_node.children).append(
                 result_nodes[record.id]

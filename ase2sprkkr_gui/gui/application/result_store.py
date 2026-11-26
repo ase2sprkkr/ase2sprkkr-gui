@@ -6,12 +6,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
+from types import MappingProxyType
 
+from ase2sprkkr import InputParameters
 from kkrunner.files import FileState, FileVersion
 from ase2sprkkr_gui.gui.application.potential_version import PotentialFileVersion
 from ase2sprkkr_gui.gui.application.result_contract import ResultCapabilities
-from ase2sprkkr_gui.gui.application.result_files import capture_result_files
-from ase2sprkkr.outputs import result_file_version
+from ase2sprkkr.outputs import TaskResult, capture_result_file_versions, result_file_version
 from ase2sprkkr_gui.gui.application.structure_snapshot import StructureSnapshot
 from ase2sprkkr_gui.gui.application.workspace import EmptySpheresState
 from ase2sprkkr_gui.physics.composition import structure_formula
@@ -32,12 +33,8 @@ def _snapshot_input_parameters(parameters: Any | None) -> Any | None:
     if parameters is None:
         return None
 
-    copier = getattr(parameters, "copy", None)
-    if callable(copier):
-        try:
-            return copier(copy_values=True)
-        except TypeError:
-            pass
+    if isinstance(parameters, InputParameters):
+        return parameters.copy(copy_values=True)
 
     if isinstance(parameters, Mapping):
         return deepcopy(dict(parameters))
@@ -298,44 +295,6 @@ class ResultStore:
         source_id = self.state(state_id).potential_source_result_id
         return self._results.get(source_id) if source_id is not None else None
 
-    def imported_scf_source(self, record: ResultRecord) -> ResultRecord | None:
-        """Find a uniquely identifiable SCF source for an imported result.
-
-        Imported files have independent structure states: do not rewrite their
-        scientific provenance merely to group them in a history tree. A source
-        may be inferred for presentation only when both results still have
-        usable, current potential snapshots with identical content. Paths may
-        differ (e.g. a copied POTFIL), but ambiguous SCFs never become parents.
-        """
-        if not record.imported or record.task_name in {"scf", "empty_spheres"}:
-            return None
-        state = self.state_for_result(record)
-        version = state.potential_version if state is not None else None
-        if version is None or not version.available or not version.is_current():
-            return None
-
-        sources = []
-        for candidate in self.imported_results(record.directory):
-            if candidate.id == record.id or candidate.task_name != "scf":
-                continue
-            if candidate.output_state_id is None:
-                continue
-            scf_state = self.state(candidate.output_state_id)
-            scf_version = scf_state.potential_version
-            if (
-                scf_version is None
-                or not scf_version.available
-                or scf_version.kind != version.kind
-                or scf_version.digest != version.digest
-                or scf_state.source_dependencies != state.source_dependencies
-                or not scf_version.is_current()
-            ):
-                continue
-            sources.append(candidate)
-            if len(sources) > 1:
-                return None
-        return sources[0] if sources else None
-
     def branch_id_for_result(self, record: ResultRecord) -> int | None:
         state = self.state_for_result(record)
         return state.branch_id if state is not None else None
@@ -405,7 +364,7 @@ class ResultStore:
         # CLUPOT alone is not self-contained. Retain only its small site
         # mapping and canonical host reference alongside the versioned file.
         # Ordinary periodic POTFIL states still avoid duplicate snapshots.
-        is_embedded = getattr(atoms, "embedding_host", None) is not None
+        is_embedded = atoms.info.get("sprkkr_embedding_host") is not None
         snapshot = (
             StructureSnapshot.capture(atoms)
             if _snapshot_needed(resolved_version) or is_embedded
@@ -665,7 +624,10 @@ class ResultStore:
         imported: bool,
     ) -> ResultRecord:
         """Snapshot one result record completely before anything is committed."""
-        captured_files = capture_result_files(result)
+        captured_files = (
+            capture_result_file_versions(result)
+            if isinstance(result, TaskResult) else MappingProxyType({})
+        )
         output_version = None
         if output_path is not None:
             path = Path(output_path).expanduser().absolute()
@@ -676,7 +638,10 @@ class ResultStore:
                 None,
             )
             if output_version is None:
-                output_version = result_file_version(result, output_path)
+                output_version = (
+                    result_file_version(result, output_path)
+                    if isinstance(result, TaskResult) else FileVersion.capture(path)
+                )
         return ResultRecord(
             id=self._next_result_id,
             result=result,
