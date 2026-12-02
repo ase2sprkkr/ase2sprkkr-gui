@@ -173,10 +173,11 @@ def test_project_browser_reloads_changes_during_initial_load(tmp_path):
 
     class SlowProjects(ProjectRepository):
         def projects(self):
+            snapshot = super().projects()
             started.set()
             if not release.wait(5):
                 raise RuntimeError("Timed out waiting for the test to release loading")
-            return super().projects()
+            return snapshot
 
     repository = SlowProjects(tmp_path / "projects")
     repository.create("First")
@@ -185,6 +186,7 @@ def test_project_browser_reloads_changes_during_initial_load(tmp_path):
     try:
         _await_background_start(started)
         repository.create("Second")
+        browser.reload_projects()
     finally:
         release.set()
     _await_initial_load(browser)
@@ -258,7 +260,7 @@ def test_job_source_change_recomputes_project_projection(tmp_path):
     dialog.close()
 
 
-def test_repository_refresh_updates_open_project_browser(tmp_path):
+def test_manual_refresh_reads_external_project_changes_once(tmp_path, monkeypatch):
     application = QApplication.instance() or QApplication([])
     directory = tmp_path / "projects"
     repository = ProjectRepository(directory)
@@ -268,14 +270,21 @@ def test_repository_refresh_updates_open_project_browser(tmp_path):
 
     second = ProjectRepository(directory)
     snapshot = second.project(project.id)
-    second.save(
-        snapshot.modify(name="Changed elsewhere"),
-        expected_generation=snapshot.generation,
-    )
+    second.save(snapshot.modify(name="Changed elsewhere"))
 
-    repository.refresh()
+    assert _find_project_item(dialog, "Original")
+    reads = []
+    projects = repository.projects
+
+    def read_projects():
+        reads.append(True)
+        return projects()
+
+    monkeypatch.setattr(repository, "projects", read_projects)
+    dialog.refresh_projects_button.click()
     application.processEvents()
 
+    assert reads == [True]
     assert _find_project_item(dialog, "Changed elsewhere").text(0) == "Changed elsewhere"
     dialog.close()
 
@@ -289,10 +298,7 @@ def test_conflict_replays_only_requested_project_change(tmp_path, monkeypatch):
 
     external = ProjectRepository(directory)
     current = external.project(project.id)
-    external.save(
-        current.modify(name="Externally renamed"),
-        expected_generation=current.generation,
-    )
+    external.save(current.modify(name="Externally renamed"))
 
     monkeypatch.setattr(
         QMessageBox,
@@ -322,20 +328,17 @@ def test_failed_conflict_retry_reloads_external_project_state(tmp_path, monkeypa
 
     external = ProjectRepository(directory)
     current = external.project(project.id)
-    external.save(
-        current.modify(name="Changed elsewhere"),
-        expected_generation=current.generation,
-    )
+    external.save(current.modify(name="Changed elsewhere"))
 
     original_save = repository.save
     save_calls = 0
 
-    def fail_retry(edited, *, expected_generation):
+    def fail_retry(edited):
         nonlocal save_calls
         save_calls += 1
         if save_calls == 2:
             raise ProjectRepositoryError("simulated write failure")
-        return original_save(edited, expected_generation=expected_generation)
+        return original_save(edited)
 
     monkeypatch.setattr(repository, "save", fail_retry)
     monkeypatch.setattr(
@@ -456,6 +459,30 @@ def test_project_browser_moves_multiple_completed_records_to_another_project(tmp
     assert expected == {"run-1": origin.id, "run-2": origin.id}
     assert browser.active_project_id is None  # Moving records does not activate a project.
     assert {job.project_id for job in browser.jobs.visible_jobs} == {target.id}
+    browser.close()
+
+
+def test_cancelled_move_keeps_new_project_visible(tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QInputDialog
+    from ase2sprkkr_gui.gui.dialogs.assign_results import AssignResultsDialog
+
+    application = QApplication.instance() or QApplication([])
+    projects = ProjectRepository(tmp_path / "projects")
+    origin = projects.create("Origin")
+    source = _JobSource((_job("run-1", dataset="A", project_id=origin.id),))
+    browser = _dialog(projects, source)
+
+    def create_and_cancel(dialog):
+        dialog._new_project()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(QInputDialog, "getText", lambda *args: ("New project", True))
+    monkeypatch.setattr(AssignResultsDialog, "exec", create_and_cancel)
+    browser._move_selected_runs(("run-1",))
+    application.processEvents()
+
+    assert _find_project_item(browser, "New project")
+    assert source.job("run-1").project_id == origin.id
     browser.close()
 
 
