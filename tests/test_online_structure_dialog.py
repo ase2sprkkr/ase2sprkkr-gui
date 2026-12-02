@@ -1,8 +1,5 @@
-import os
 import time
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
 
 from ase import Atoms
 from PyQt6.QtGui import QColor, QPalette
@@ -96,36 +93,24 @@ def test_search_fetch_and_open_use_one_provider_flow():
     assert provider.fetch_calls == [provider.summary]
     assert dialog.selected_atoms.get_chemical_formula() == "FeO"
     assert dialog.selected_atoms.info["online_database"]["entry_id"] == "test-1"
-    dialog.close()
-
-
-def test_downloaded_structure_is_cached_when_selection_changes():
-    application = QApplication.instance() or QApplication([])
-    provider = _FakeProvider()
-    second_summary = StructureSummary(
-        provider_id=provider.id,
-        entry_id="test-2",
-        formula="Cu",
-        name="second structure",
-        site_count=1,
-    )
-    dialog = OnlineStructureDialog(providers=(provider,))
-    dialog._fill_table(SearchPage((provider.summary, second_summary)))
-
-    dialog._table.selectRow(0)
-    _process_until(application, dialog._open_button.isEnabled)
     downloaded = dialog._downloaded
-    assert len(provider.fetch_calls) == 1
     assert dialog._table.item(0, 0).data(_DOWNLOADED_ROLE)
-
+    second = StructureSummary(provider_id=provider.id, entry_id="test-2", formula="Cu",
+                              name="second structure", site_count=1)
+    dialog._fill_table(SearchPage((provider.summary, second)))
     dialog._table.selectRow(1)
     _process_until(application, lambda: len(provider.fetch_calls) == 2)
     dialog._table.selectRow(0)
     application.processEvents()
-
     assert dialog._open_button.isEnabled()
     assert dialog._downloaded is downloaded
     assert len(provider.fetch_calls) == 2
+    dialog._search_token = 3
+    dialog._search_failed(3, "A long provider error " * 20)
+
+    assert dialog._results_stack.currentWidget() is dialog._status_panel
+    assert dialog._search_status.wordWrap()
+    assert "A long provider error" in dialog._search_status.text()
     dialog.close()
     application.processEvents()
 
@@ -211,45 +196,6 @@ def test_advanced_controls_build_one_normalized_query():
     application.processEvents()
 
 
-def test_provider_specific_editor_adds_typed_condition():
-    application = QApplication.instance() or QApplication([])
-    dialog = OnlineStructureDialog()
-    nomad_index = dialog._provider_combo.findData("nomad")
-    dialog._provider_combo.setCurrentIndex(nomad_index)
-    application.processEvents()
-
-    editor = dialog._provider_filter_editor
-    program_index = editor.property_combo.findData("program")
-    editor.property_combo.setCurrentIndex(program_index)
-    contains_index = editor.operator_combo.findData("CONTAINS")
-    editor.operator_combo.setCurrentIndex(contains_index)
-    editor.value_edit.setText("VASP")
-    editor._add_filter()
-
-    query = dialog._query()
-
-    assert len(query.property_filters) == 1
-    assert query.property_filters[0].key == "program"
-    assert query.property_filters[0].operator == "CONTAINS"
-    assert query.property_filters[0].value == "VASP"
-    dialog.close()
-    application.processEvents()
-
-
-def test_search_error_replaces_table_and_wraps():
-    application = QApplication.instance() or QApplication([])
-    dialog = OnlineStructureDialog(providers=(_FakeProvider(),))
-    dialog._show_results("Previous successful result.")
-
-    dialog._search_token = 3
-    dialog._search_failed(3, "A long provider error " * 20)
-
-    assert dialog._results_stack.currentWidget() is dialog._status_panel
-    assert dialog._search_status.wordWrap()
-    assert "A long provider error" in dialog._search_status.text()
-    dialog.close()
-
-
 def test_default_dialog_lists_all_supported_providers():
     application = QApplication.instance() or QApplication([])
     dialog = OnlineStructureDialog()
@@ -273,6 +219,20 @@ def test_default_dialog_lists_all_supported_providers():
     assert not dialog._hide_duplicates.isEnabled()
     assert "NOMAD entry ID" in dialog._text_edit.placeholderText()
     assert dialog._query_mode.findData("anonymous") >= 0
+    editor = dialog._provider_filter_editor
+    program_index = editor.property_combo.findData("program")
+    editor.property_combo.setCurrentIndex(program_index)
+    contains_index = editor.operator_combo.findData("CONTAINS")
+    editor.operator_combo.setCurrentIndex(contains_index)
+    editor.value_edit.setText("VASP")
+    editor._add_filter()
+
+    query = dialog._query()
+
+    assert len(query.property_filters) == 1
+    assert query.property_filters[0].key == "program"
+    assert query.property_filters[0].operator == "CONTAINS"
+    assert query.property_filters[0].value == "VASP"
 
     materials_cloud_index = dialog._provider_combo.findData(
         "materials-cloud-mc3d-pbe"

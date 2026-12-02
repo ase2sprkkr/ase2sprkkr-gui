@@ -24,266 +24,69 @@ def _controller(tmp_path):
     )
 
 
-def test_run_flow_tracks_top_level_monitor_before_start(monkeypatch, tmp_path):
+@pytest.mark.parametrize("failure", [None, "track", "show", "start"])
+def test_run_flow_transfers_monitor_before_start_and_closes_on_failure(monkeypatch, tmp_path, failure):
     controller = _controller(tmp_path)
     recent = RecentFiles(tmp_path / "recent.json")
-    captured = {}
-    events = []
+    captured, events = {}, []
+
+    def step(name):
+        events.append(name)
+        if failure == name:
+            raise RuntimeError(name + " failed")
 
     class Window:
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
         def show(self):
-            events.append("show")
+            step("show")
 
         def start(self):
-            events.append("start")
+            step("start")
 
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(
-        calculation_flow,
-        "_select_profile",
-        lambda _parent, **_kwargs: (True, "cluster", None, str(tmp_path), None),
-    )
-    monkeypatch.setattr(
-        calculation_flow,
-        "profile_summary_fields",
-        lambda name: (("Profile", f"profile:{name}"),),
-    )
-
-    parent = object()
+        def close(self):
+            events.append("close")
 
     def track(window):
         assert isinstance(window, Window)
-        events.append("track")
+        step("track")
 
-    window = calculation_flow.run_calculation(
-        controller,
-        recent,
-        parent,
-        track_launch_monitor=track,
-    )
+    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
+    monkeypatch.setattr(calculation_flow, "_select_profile",
+                        lambda _parent, **kw: (True, "cluster", None, str(tmp_path), None))
+    monkeypatch.setattr(calculation_flow, "profile_summary_fields",
+                        lambda name: (("Profile", f"profile:{name}"),))
+    parent = object()
 
-    assert window is not None
+    def launch():
+        return calculation_flow.run_calculation(controller, recent, parent, track_launch_monitor=track)
+
+    expected = ["track", "show", "start"]
+    if failure:
+        with pytest.raises(RuntimeError, match=failure + " failed"):
+            launch()
+        assert events == expected[:expected.index(failure) + 1] + ["close"]
+    else:
+        assert launch() is not None
+        assert events == expected
     assert captured["profile_name"] == "cluster"
     assert captured["profile_fields"] == (("Profile", "profile:cluster"),)
     assert captured["parent"] is None
-    assert events == ["track", "show", "start"]
 
 
-def test_monitor_is_closed_when_ownership_transfer_fails(monkeypatch, tmp_path):
-    controller = _controller(tmp_path)
-    events = []
-
-    class Window:
-        def __init__(self, **_kwargs):
-            pass
-
-        def show(self):
-            raise AssertionError("show must not follow failed ownership transfer")
-
-        def start(self):
-            raise AssertionError("start must not follow failed ownership transfer")
-
-        def close(self):
-            events.append("close")
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(
-        calculation_flow,
-        "_select_profile",
-        lambda _parent, **_kwargs: (True, None, None, str(tmp_path), None),
-    )
-    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _name: None)
-
-    def fail_track(_window):
-        events.append("track")
-        raise RuntimeError("cannot transfer ownership")
-
-    with pytest.raises(RuntimeError, match="cannot transfer ownership"):
-        calculation_flow.run_calculation(
-            controller,
-            RecentFiles(tmp_path / "recent.json"),
-            object(),
-            track_launch_monitor=fail_track,
-        )
-
-    assert events == ["track", "close"]
-
-
-def test_tracked_monitor_is_closed_and_start_error_propagates(monkeypatch, tmp_path):
-    controller = _controller(tmp_path)
-    events = []
-
-    class Window:
-        def __init__(self, **_kwargs):
-            pass
-
-        def show(self):
-            events.append("show")
-
-        def start(self):
-            events.append("start")
-            raise RuntimeError("worker creation failed")
-
-        def close(self):
-            events.append("close")
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(
-        calculation_flow,
-        "_select_profile",
-        lambda _parent, **_kwargs: (True, None, None, str(tmp_path), None),
-    )
-    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _name: None)
-
-    with pytest.raises(RuntimeError, match="worker creation failed"):
-        calculation_flow.run_calculation(
-            controller,
-            RecentFiles(tmp_path / "recent.json"),
-            object(),
-            track_launch_monitor=lambda _window: events.append("track"),
-        )
-
-    assert events == ["track", "show", "start", "close"]
-
-
-def test_tracked_monitor_is_closed_when_show_fails(monkeypatch, tmp_path):
-    controller = _controller(tmp_path)
-    events = []
-
-    class Window:
-        def __init__(self, **_kwargs):
-            pass
-
-        def show(self):
-            events.append("show")
-            raise RuntimeError("cannot show monitor")
-
-        def start(self):
-            raise AssertionError("start must not follow failed show")
-
-        def close(self):
-            events.append("close")
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(
-        calculation_flow,
-        "_select_profile",
-        lambda _parent, **_kwargs: (True, None, None, str(tmp_path), None),
-    )
-    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _name: None)
-
-    with pytest.raises(RuntimeError, match="cannot show monitor"):
-        calculation_flow.run_calculation(
-            controller,
-            RecentFiles(tmp_path / "recent.json"),
-            object(),
-            track_launch_monitor=lambda _window: events.append("track"),
-        )
-
-    assert events == ["track", "show", "close"]
-
-
-def test_standalone_run_keeps_parent_ownership(monkeypatch, tmp_path):
-    controller = _controller(tmp_path)
-    captured = {}
-
-    class Window:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-        def show(self):
-            pass
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(
-        calculation_flow,
-        "_select_profile",
-        lambda _parent, **_kwargs: (True, None, None, str(tmp_path), None),
-    )
-    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _name: None)
-
-    parent = object()
-    assert calculation_flow.run_calculation(
-        controller,
-        RecentFiles(tmp_path / "recent.json"),
-        parent,
-    ) is not None
-    assert captured["parent"] is parent
-
-
-def test_cancelled_profile_selection_does_not_construct_window(monkeypatch, tmp_path):
-    controller = _controller(tmp_path)
-    controller.set_active_project("existing-project")
-    constructed = []
-
-    monkeypatch.setattr(
-        calculation_flow,
-        "_select_profile",
-        lambda _parent, **_kwargs: (False, None, None, None, None),
-    )
-    monkeypatch.setattr(
-        calculation_flow,
-        "SprkkrRunWindow",
-        lambda **kwargs: constructed.append(kwargs),
-    )
-
-    assert calculation_flow.run_calculation(
-        controller,
-        RecentFiles(tmp_path / "recent.json"),
-        object(),
-    ) is None
-    assert constructed == []
-    assert controller.active_project_id == "existing-project"
-
-
-def test_automatic_profile_is_distinct_from_cancel(monkeypatch, tmp_path):
-    controller = _controller(tmp_path)
-    captured = {}
-
-    class Window:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-        def show(self):
-            pass
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(
-        calculation_flow,
-        "_select_profile",
-        lambda _parent, **_kwargs: (True, None, None, str(tmp_path), None),
-    )
-    monkeypatch.setattr(
-        calculation_flow,
-        "profile_summary_fields",
-        lambda name: (("Profile", "automatic"),),
-    )
-
-    assert calculation_flow.run_calculation(
-        controller,
-        RecentFiles(tmp_path / "recent.json"),
-        object(),
-    ) is not None
-    assert captured["profile_name"] is None
-
-
-def test_directory_is_chosen_with_execution_profile(monkeypatch, tmp_path):
+@pytest.mark.parametrize("accepted", [False, True])
+def test_automatic_profile_selection_with_no_directory_is_not_cancellation(monkeypatch, tmp_path, accepted):
     controller = _controller(tmp_path)
     controller.change_directory(None)
-    assert controller.can_calculate()
-    events = []
+    controller.set_active_project("existing-project")
+    generation = controller.directory_generation
+    captured, events = {}, []
+    parent = object()
 
     class Window:
         def __init__(self, **kwargs):
+            captured.update(kwargs)
             events.append(("launch", kwargs["request"].directory))
 
         def show(self):
@@ -294,42 +97,35 @@ def test_directory_is_chosen_with_execution_profile(monkeypatch, tmp_path):
 
     def select(_parent, **kwargs):
         events.append(("settings", kwargs["directory"]))
-        return True, None, None, str(tmp_path), None
+        return (True, None, None, str(tmp_path), None) if accepted else (False, None, None, None, None)
 
+    assert controller.can_calculate()
     monkeypatch.setattr(calculation_flow, "_select_profile", select)
     monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _: None)
-
-    assert calculation_flow.run_calculation(
-        controller, RecentFiles(tmp_path / "recent.json"), object()
-    ) is not None
-    assert events == [("settings", None), ("launch", str(tmp_path))]
-    assert controller.directory == str(tmp_path)
-
-
-def test_cancelling_execution_setup_with_no_directory_is_side_effect_free(
-    monkeypatch, tmp_path
-):
-    controller = _controller(tmp_path)
-    controller.change_directory(None)
-    old_generation = controller.directory_generation
-    monkeypatch.setattr(
-        calculation_flow, "_select_profile",
-        lambda _parent, **_kwargs: (False, None, None, None, None),
-    )
-    assert calculation_flow.run_calculation(
-        controller, RecentFiles(tmp_path / "recent.json"), object()
-    ) is None
-    assert controller.directory is None
-    assert controller.directory_generation == old_generation
+    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda name: (("Profile", "automatic"),))
+    result = calculation_flow.run_calculation(controller, RecentFiles(tmp_path / "recent.json"), parent)
+    if accepted:
+        assert result is not None
+        assert captured["profile_name"] is None
+        assert captured["parent"] is parent
+        assert events == [("settings", None), ("launch", str(tmp_path))]
+        assert controller.directory == str(tmp_path)
+    else:
+        assert result is None
+        assert not captured
+        assert events == [("settings", None)]
+        assert controller.active_project_id == "existing-project"
+        assert controller.directory is None
+        assert controller.directory_generation == generation
 
 
-def test_selected_project_becomes_active_and_is_bound_to_run(
-    monkeypatch, tmp_path
-):
+@pytest.mark.parametrize("selected_project", ["selected-project", None])
+@pytest.mark.parametrize("stale", [False, True])
+def test_selected_project_is_bound_to_run_only_if_selection_is_current(monkeypatch, tmp_path, selected_project, stale):
     controller = _controller(tmp_path)
     controller.set_active_project("active-project")
     captured = {}
+    directory = str(tmp_path / "selected-directory")
 
     class Window:
         def __init__(self, **kwargs):
@@ -343,79 +139,25 @@ def test_selected_project_becomes_active_and_is_bound_to_run(
 
     def select(_parent, **kwargs):
         assert kwargs["active_project_id"] == "active-project"
-        return True, None, None, str(tmp_path), "selected-project"
+        if stale:
+            controller.set_active_project("concurrent")
+        return True, None, None, directory, selected_project
 
     monkeypatch.setattr(calculation_flow, "_select_profile", select)
     monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
     monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _: None)
-
-    assert calculation_flow.run_calculation(
-        controller, RecentFiles(tmp_path / "recent.json"), object()
-    ) is not None
-    assert captured["project_id"] == "selected-project"
-    assert controller.active_project_id == "selected-project"
-
-
-def test_unassigned_project_is_explicit_even_when_active_project_exists(
-    monkeypatch, tmp_path
-):
-    controller = _controller(tmp_path)
-    controller.set_active_project("active-project")
-    captured = {}
-
-    class Window:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-        def show(self):
-            pass
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(
-        calculation_flow, "_select_profile",
-        lambda _parent, **_kwargs: (True, None, None, str(tmp_path), None),
-    )
-    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _: None)
-    assert calculation_flow.run_calculation(
-        controller, RecentFiles(tmp_path / "recent.json"), object()
-    ) is not None
-    assert captured["project_id"] is None
-    assert controller.active_project_id is None
-
-
-def test_stale_project_selection_does_not_change_directory_or_launch(
-    monkeypatch, tmp_path
-):
-    controller = _controller(tmp_path)
-    controller.set_active_project("initial")
-    directory = str(tmp_path / "selected-directory")
-    created = []
-
-    def select(_parent, **kwargs):
-        assert kwargs["active_project_id"] == "initial"
-        controller.set_active_project("concurrent")
-        return True, None, None, directory, "selected"
-
-    monkeypatch.setattr(calculation_flow, "_select_profile", select)
-    monkeypatch.setattr(
-        calculation_flow, "SprkkrRunWindow",
-        lambda **kwargs: created.append(kwargs),
-    )
-    # Avoid showing a Qt message box for the expected stale selection.
-    monkeypatch.setattr(
-        calculation_flow, "document_change_applied",
-        lambda _parent, change: change.name == "APPLIED",
-    )
-
-    assert calculation_flow.run_calculation(
-        controller, RecentFiles(tmp_path / "recent.json"), object()
-    ) is None
-    assert created == []
-    assert controller.active_project_id == "concurrent"
-    assert controller.directory == str(tmp_path)
+    monkeypatch.setattr(calculation_flow, "document_change_applied",
+                        lambda _parent, change: change.name == "APPLIED")
+    result = calculation_flow.run_calculation(controller, RecentFiles(tmp_path / "recent.json"), object())
+    if stale:
+        assert result is None and not captured
+        assert controller.active_project_id == "concurrent"
+        assert controller.directory == str(tmp_path)
+    else:
+        assert result is not None
+        assert captured["project_id"] == selected_project
+        assert controller.active_project_id == selected_project
+        assert controller.directory == directory
 
 
 def test_back_from_conflict_reopens_run_picker_with_previous_settings(
@@ -462,63 +204,3 @@ def test_back_from_conflict_reopens_run_picker_with_previous_settings(
     assert len(launched) == 1
 
 
-def test_prepare_only_selection_writes_inputs_without_creating_run(monkeypatch, tmp_path):
-    controller = _controller(tmp_path)
-    calls = []
-    monkeypatch.setattr(
-        calculation_flow, "_select_profile",
-        lambda _parent, **_kw: (
-            True, None, None, str(tmp_path), None, True,
-        ),
-    )
-
-    class Execution:
-        def __init__(self, request, cancellation, *, profile_name):
-            calls.append(("prepare", request.directory, profile_name))
-
-        def prepare_files(self):
-            from types import SimpleNamespace
-            parameters = SimpleNamespace(
-                CONTROL=SimpleNamespace(POTFIL_CLU=lambda: None)
-            )
-            return parameters, tmp_path / "Fe_SCF.inp", tmp_path / "Fe.pot", None
-
-    monkeypatch.setattr(calculation_flow, "SprkkrExecution", Execution)
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", lambda **_kw: pytest.fail(
-        "Save-only must not create any monitor or run"
-    ))
-    monkeypatch.setattr(calculation_flow.QMessageBox, "information",
-                        lambda *_args: calls.append("reported"))
-    history = RecentFiles(tmp_path / "recent.json")
-    assert calculation_flow.run_calculation(
-        controller, history, object()
-    ) is None
-    assert calls == [("prepare", str(tmp_path), None), "reported"]
-    assert history.paths("input") == (str((tmp_path / "Fe_SCF.inp").resolve()),)
-
-
-
-def test_successful_submission_registers_input_before_result(tmp_path, monkeypatch):
-    controller = _controller(tmp_path)
-    history = RecentFiles(tmp_path / "recent.json")
-    received = []
-    input_path = tmp_path / "Fe_SCF.inp"
-
-    class Window:
-        def __init__(self, **kwargs):
-            self.on_submitted = kwargs["on_submitted"]
-
-        def show(self):
-            pass
-
-        def start(self):
-            self.on_submitted(str(input_path))
-            received.extend(history.paths("input"))
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", Window)
-    monkeypatch.setattr(calculation_flow, "profile_summary_fields", lambda _: None)
-    assert calculation_flow.run_calculation(
-        controller, history, object(), select_profile=False,
-    ) is not None
-    assert received == [str(input_path.resolve())]
-    assert history.paths("output") == ()

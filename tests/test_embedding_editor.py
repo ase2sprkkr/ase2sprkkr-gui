@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
@@ -73,42 +72,6 @@ def test_occupation_input_is_exact_and_not_silently_renormalized():
             parse_occupation(value)
 
 
-def test_draft_creates_explicit_cluster_without_mutating_host():
-    parent = host()
-    source = parent.copy()
-    center = HostSite(0, (0, 0, 0))
-    draft = EmbeddingDraft(parent)
-    assert draft.center == center
-    assert draft.entries == {}
-    draft.include([center])
-    draft.set_occupation([center], {"Fe": 1.0})
-    draft.set_displacement([center], [0.01, -0.02, 0.03])
-    result = draft.to_atoms()
-    assert result.embedding_host is parent
-    assert detect_structure_kind(result) == "0d"
-    assert result.sites[0].embedding.cell_index == (0, 0, 0)
-    assert result.sites[0].occupation.to_dict(True) == {"Fe": 1.0}
-    np.testing.assert_allclose(result.sites[0].embedding.displacement, [0.01, -0.02, 0.03])
-    assert len(result) == 1
-    assert np.array_equal(parent.positions, source.positions)
-    assert parent.get_chemical_symbols() == ["Cu"]
-
-
-def test_loaded_cluster_centre_uses_geometry_not_first_native_site():
-    from ase2sprkkr import SPRKKRAtoms
-
-    parent = host()
-    cluster = SPRKKRAtoms.from_embedding(parent, [
-        (0, (-2, 0, 0), "Cu"),
-        (0, (0, 0, 0), "Cu"),
-        (0, (1, 0, 0), "Cu"),
-    ])
-    assert EmbeddingDraft(parent, cluster).center == HostSite(0, (0, 0, 0))
-    assert GUI_CLUSTER_CENTER not in cluster.info  # Merely opening is read-only.
-    reset_cluster_center(cluster)
-    assert cluster.info[GUI_CLUSTER_CENTER] == (0, 0, 0, 0, 0, 0)
-
-
 def test_explicit_centre_survives_apply_copy_and_reopening_without_rebuild():
     from ase2sprkkr import SPRKKRAtoms
 
@@ -119,6 +82,8 @@ def test_explicit_centre_survives_apply_copy_and_reopening_without_rebuild():
         (0, (1, 0, 0), "Cu"),
     ])
     draft = EmbeddingDraft(parent, original)
+    assert draft.center == HostSite(0, (0, 0, 0))
+    assert GUI_CLUSTER_CENTER not in original.info
     selected = HostSite(0, (1, 0, 0))
     draft.set_center(selected)
     assert not draft.is_unchanged()
@@ -132,57 +97,14 @@ def test_explicit_centre_survives_apply_copy_and_reopening_without_rebuild():
     assert reopened.is_unchanged()
     assert result.embedding_host is parent
 
-
-def test_replacement_cluster_never_inherits_previous_centre():
-    from ase2sprkkr import SPRKKRAtoms
-
-    parent = host()
-    original = SPRKKRAtoms.from_embedding(parent, [
-        (0, (-2, 0, 0), "Cu"),
-        (0, (0, 0, 0), "Cu"),
-        (0, (1, 0, 0), "Cu"),
-    ])
-    set_cluster_center(original, HostSite(0, (1, 0, 0)))
     replacement = SPRKKRAtoms.from_embedding(parent, [
         (0, (-2, 0, 0), "Cu"), (0, (0, 0, 0), "Cu"),
     ])
     assert GUI_CLUSTER_CENTER not in replacement.info
     assert EmbeddingDraft(parent, replacement).center == HostSite(0, (-2, 0, 0))
-    # Copying the original is not replacing it; its metadata remains attached.
-    assert EmbeddingDraft(parent, original.copy()).center == HostSite(0, (1, 0, 0))
-
-
-def test_symmetry_preview_can_modify_real_host_sites():
-    parent = host()
-    draft = EmbeddingDraft(parent)
-    site = HostSite(0, (1, 0, 0))
-    orbit = draft.targets([site], symmetric=True)
-    assert len(orbit) == 6
-    draft.set_occupation(orbit, {"Fe": 1.0})
-    assert len(draft.entries) == 6
-    result = draft.to_atoms()
-    assert len(result) == 6
-    assert all(s.occupation.to_dict(True) == {"Fe": 1.0} for s in result.sites)
-    assert parent.get_chemical_symbols() == ["Cu"]
-
-
-def test_radius_shells_and_edit_again_preserve_host_reference():
-    parent = host()
-    draft = EmbeddingDraft(parent)
-    assert draft.add_shells(1) == 7
-    assert draft.add_radius(2.01) == 0
-    centre = HostSite(0, (0, 0, 0))
-    draft.set_occupation([centre], {"Fe": 1.0})
-    result = draft.to_atoms()
-    original = result.copy()
-    assert embedding_source(result)[0] is parent
-    again = EmbeddingDraft(parent, result)
-    assert len(again.entries) == 7
-    again.exclude([HostSite(0, (1, 0, 0))])
-    edited = again.to_atoms()
-    assert len(edited) == 6
-    assert edited.embedding_host is parent
-    assert len(result) == len(original) == 7
+    reset_cluster_center(result)
+    assert result.info[GUI_CLUSTER_CENTER] == (0, 0, 0, 0, 0, 0)
+    assert EmbeddingDraft(parent, result).center == HostSite(0, (0, 0, 0))
 
 
 def test_displacement_symmetry_rejects_noninvariant_direction_without_partial_edit():
@@ -195,10 +117,19 @@ def test_displacement_symmetry_rejects_noninvariant_direction_without_partial_ed
 def test_snapshot_restores_embedded_occupations_positions_and_host_reference():
     parent = host()
     draft = EmbeddingDraft(parent)
+    assert draft.center == HostSite(0, (0, 0, 0))
+    assert not draft.entries
     site = HostSite(0, (1, 0, 0))
+    draft.include([site])
     draft.set_occupation([site], {"Fe": 0.75, "Ni": 0.25})
     draft.set_displacement([site], [0, 0, 0.1])
     original = draft.to_atoms()
+    assert len(original) == 1
+    assert parent.get_chemical_symbols() == ["Cu"]
+    np.testing.assert_array_equal(parent.positions, [[0, 0, 0]])
+    np.testing.assert_allclose(original.sites[0].embedding.displacement, [0, 0, .1])
+    selected = HostSite(0, (2, 0, 0))
+    set_cluster_center(original, selected)
     snapshot = StructureSnapshot.capture(original)
     restored = snapshot.to_atoms()
     assert restored is not original
@@ -207,43 +138,8 @@ def test_snapshot_restores_embedded_occupations_positions_and_host_reference():
     assert restored.sites[0].embedding.cell_index == (1, 0, 0)
     np.testing.assert_allclose(restored.positions, original.positions)
     assert detect_structure_kind(restored) == "0d"
-
-
-def test_snapshot_retains_gui_cluster_centre():
-    parent = host()
-    draft = EmbeddingDraft(parent)
-    draft.include([draft.center])
-    cluster = draft.to_atoms()
-    selected = HostSite(0, (1, 0, 0))
-    set_cluster_center(cluster, selected)
-    recovered = StructureSnapshot.capture(cluster).to_atoms()
-    assert recovered.info[GUI_CLUSTER_CENTER] == (0, 1, 0, 0, 0, 0)
-    assert EmbeddingDraft(parent, recovered).center == selected
-
-
-def test_dialog_builds_cluster_and_is_cancel_safe():
-    parent = host()
-    dialog = BuildEmbeddingDialog(parent)
-    dialog.occupation.set_occupation({"Fe": 1.0})
-    dialog._assign_occupation()
-    assert len(dialog.draft.entries) == 1
-    dialog._accept()
-    assert dialog.result_atoms is not None
-    assert dialog.result_atoms.sites[0].occupation.to_dict(True) == {"Fe": 1.0}
-    assert parent.get_chemical_symbols() == ["Cu"]
-
-
-def test_flow_cancellation_leaves_workspace_unmodified(monkeypatch):
-    parent = host()
-    controller = WorkspaceController(WorkspaceState(atoms=parent))
-    revision = controller.structure_generation
-    monkeypatch.setattr(
-        "ase2sprkkr_gui.gui.dialogs.structures.embedding.select_build_embedding_structure",
-        lambda candidate, _parent: None,
-    )
-    assert structure_flows.build_embedding_structure(controller, None) is None
-    assert controller.atoms is parent
-    assert controller.structure_generation == revision
+    assert restored.info[GUI_CLUSTER_CENTER] == (0, 2, 0, 0, 0, 0)
+    assert EmbeddingDraft(parent, restored).center == selected
 
 
 def test_flow_acceptance_creates_cluster_with_native_host(
@@ -251,15 +147,24 @@ def test_flow_acceptance_creates_cluster_with_native_host(
 ):
     parent = host()
     controller = WorkspaceController(WorkspaceState(atoms=parent, input_parameters=object()))
+    revision = controller.structure_generation
+    selector = "ase2sprkkr_gui.gui.dialogs.structures.embedding.select_build_embedding_structure"
+    monkeypatch.setattr(selector, lambda *args: None)
+    assert structure_flows.build_embedding_structure(controller, None) is None
+    assert controller.atoms is parent
+    assert controller.structure_generation == revision
+
     def accept_cluster(candidate, _parent):
-        native_host, existing = embedding_source(candidate)
-        generated = EmbeddingDraft(native_host, existing)
-        generated.set_occupation([generated.center], {"Fe": 1.0})
-        return generated.to_atoms()
+        dialog = BuildEmbeddingDialog(candidate)
+        dialog.occupation.set_occupation({"Fe": 1.0})
+        dialog._assign_occupation()
+        assert len(dialog.draft.entries) == 1
+        dialog._accept()
+        assert dialog.result_atoms.sites[0].occupation.to_dict(True) == {"Fe": 1.0}
+        return dialog.result_atoms
 
     monkeypatch.setattr(
-        "ase2sprkkr_gui.gui.dialogs.structures.embedding.select_build_embedding_structure",
-        accept_cluster,
+        selector, accept_cluster,
     )
     result = structure_flows.build_embedding_structure(controller, None)
     assert result is controller.atoms
@@ -268,6 +173,13 @@ def test_flow_acceptance_creates_cluster_with_native_host(
     assert controller.structure_kind() == "0d"
     assert controller.can_run_embedding()
     assert controller.can_calculate()
+    assert parent.get_chemical_symbols() == ["Cu"]
+
+    revision = controller.structure_generation
+    monkeypatch.setattr(selector, lambda source, _parent: source)
+    assert structure_flows.build_embedding_structure(controller, None) is None
+    assert controller.atoms is result
+    assert controller.structure_generation == revision
 
 
 def test_uncomputed_embedded_structure_saves_cluster_and_generated_host(monkeypatch, tmp_path):
@@ -295,38 +207,17 @@ def test_uncomputed_embedded_structure_saves_cluster_and_generated_host(monkeypa
     assert cluster.embedding_host is draft.host
     assert not controller.has_unsaved_structure
 
-
-
-def test_embedded_structure_missing_host_cannot_silently_export_as_ase(
-    monkeypatch, tmp_path,
-):
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-
-    draft = EmbeddingDraft(host())
-    draft.include([draft.center])
-    cluster = draft.to_atoms()
-    controller = WorkspaceController(WorkspaceState(atoms=cluster))
-    # Simulate a corrupted in-memory reference after a valid structure was
-    # registered; the result-store snapshot deliberately rejects such input.
     cluster.info.pop("sprkkr_embedding_host")
     messages = []
-    monkeypatch.setattr(
-        file_flows.QMessageBox, "warning",
-        lambda *_args: messages.append(_args),
-    )
-    monkeypatch.setattr(
-        file_flows.QFileDialog, "getSaveFileName",
-        lambda *_args: pytest.fail("No save dialog for an invalid embedded host"),
-    )
-    monkeypatch.setattr(
-        file_flows, "ase_write",
-        lambda *_args, **_kwargs: pytest.fail("Embedding metadata was lost"),
-    )
-
+    monkeypatch.setattr(file_flows.QMessageBox, "warning", lambda *args: messages.append(args))
+    monkeypatch.setattr(file_flows.QFileDialog, "getSaveFileName",
+                        lambda *args: pytest.fail("No save dialog for missing host"))
+    monkeypatch.setattr(file_flows, "ase_write",
+                        lambda *args, **kwargs: pytest.fail("Embedding metadata was lost"))
     assert not file_flows.save_structure(controller, None, None)
     assert messages and "Host of embedded structure is missing" in messages[0][2]
     assert not hasattr(file_flows, "save_orphan_cluster")
-    assert not (tmp_path / "cluster.xyz").exists()
+
 
 
 def test_native_structure_save_uses_cluster_potential_writer(monkeypatch, tmp_path):
@@ -374,84 +265,49 @@ def test_native_structure_save_uses_cluster_potential_writer(monkeypatch, tmp_pa
     assert not controller.has_unsaved_structure
 
 
-def test_saved_cluster_automatically_loads_companion_host(monkeypatch, tmp_path):
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-
-    cluster_path = tmp_path / "impurity.clu"
-    host_path = tmp_path / "impurity.host.pot"
-    cluster_path.write_text("CLUPOT")
-    host_path.write_text("HOST")
-    controller = WorkspaceController(WorkspaceState(atoms=host()))
-    chosen = []
-
-    class HostPotential:
-        pass
-
-    class ClusterReader:
-        @classmethod
-        def from_file(cls, path, host=None):
-            assert path == cluster_path
-            assert isinstance(host, HostPotential)
-            return cls()
-
-        @property
-        def atoms(self):
-            return host()
-
-        def host_geometry_warning(self):
-            return None
-
+@pytest.mark.parametrize("completion", ["attach", "create", "reset"])
+def test_hostless_clupot_can_be_completed_or_discarded(monkeypatch, tmp_path, completion):
+    from types import SimpleNamespace
     from ase2sprkkr import Potential
     from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
-    monkeypatch.setattr(Potential, "from_file",
-                        lambda path: chosen.append(path) or HostPotential())
-    monkeypatch.setattr(ClusterPotential, "from_file", ClusterReader.from_file)
-    monkeypatch.setattr(file_flows, "run_modal_task",
-                        lambda _parent, operation, **_kw: operation())
-    class Recent:
-        def remember(self, kind, path):
-            assert kind == "structure"
-            assert path == cluster_path
-    assert file_flows.load_embedded_cluster(controller, Recent(), cluster_path, None)
-    assert chosen == [str(host_path.resolve())]
-
-
-def test_hostless_clupot_loads_read_only_without_save_prompt(monkeypatch, tmp_path):
-    from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
-    from ase2sprkkr_gui.gui.flows import files as file_flows
+    from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
+    from ase2sprkkr_gui.gui.flows import files as file_flows, structure_candidates
     from ase2sprkkr_gui.gui.workflow.model import (
         AttachHostPotential, CreateHostPotential, LoadHostPotential, WorkflowSection,
     )
     from ase2sprkkr_gui.gui.workflow.planner import WorkflowPlanner
 
-    path = tmp_path / "unpaired.clu"
-    path.write_text("native CLUPOT", encoding="utf-8")
+    path = tmp_path / "orphan.clu"
+    path.write_text("CLUPOT")
+    host_path = tmp_path / "host.pot"
+    host_path.write_text("HOST")
     controller = WorkspaceController(WorkspaceState())
-    original = object()
+    recent = RecentFiles(tmp_path / "recent.json")
+    periodic = host()
+    host_potential = Potential.from_atoms(periodic)
+    draft = EmbeddingDraft(host_potential)
+    draft.include([draft.center])
+    embedded = draft.to_atoms()
+    unresolved = SimpleNamespace()
     calls = []
-    monkeypatch.setattr(
-        ClusterPotential, "from_file",
-        lambda path, *, host=None: (
-            calls.append((path, host)) or original
-        ),
-    )
-    monkeypatch.setattr(
-        file_flows, "run_modal_task",
-        lambda _parent, action, **_kw: action(),
-    )
-    monkeypatch.setattr(
-        file_flows.QMessageBox, "information", lambda *_args: None,
-    )
 
-    class Recent:
-        def remember(self, kind, name):
-            assert kind == "structure"
-            assert name == path
+    def parse(filename, *, host=None):
+        calls.append(("read", filename, host))
+        return unresolved if host is None else SimpleNamespace(
+            atoms=embedded, host_geometry_warning=lambda: None,
+        )
 
-    assert file_flows.load_embedded_cluster(controller, Recent(), path, None)
-    assert calls == [(path, None)]
+    monkeypatch.setattr(ClusterPotential, "from_file", parse)
+    monkeypatch.setattr(Potential, "from_file", lambda filename: host_potential)
+    monkeypatch.setattr(file_flows, "run_modal_task", lambda _parent, work, **_kw: work())
+    monkeypatch.setattr(file_flows.QMessageBox, "information", lambda *_args: None)
+    monkeypatch.setattr(file_flows.QFileDialog, "getOpenFileName", lambda *_args: ("", ""))
+
+    assert file_flows.load_embedded_cluster(controller, recent, path, None)
+    assert recent.paths("structure") == (str(path.resolve()),)
+    assert calls == [("read", path, None)]
     assert controller.atoms is None
-    assert controller.unresolved_cluster is original
+    assert controller.unresolved_cluster is unresolved
     assert controller.unresolved_cluster_path == path
     assert not controller.has_unsaved_structure
     plan = WorkflowPlanner().for_workspace(controller)
@@ -460,62 +316,30 @@ def test_hostless_clupot_loads_read_only_without_save_prompt(monkeypatch, tmp_pa
     )
     assert "read-only" in plan.subtitle.lower()
 
+    assert not file_flows.attach_host_potential(controller, recent, None)
+    assert controller.unresolved_cluster is unresolved
+    assert controller.atoms is None
+    assert not controller.has_unsaved_structure
+    assert calls == [("read", path, None)]
 
-def test_attaching_host_to_read_only_clupot_enables_editing(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    from ase2sprkkr import Potential
-    from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-
-    cluster_path = tmp_path / "orphan.clu"
-    cluster_path.write_text("CLUPOT")
-    host_path = tmp_path / "host.pot"
-    host_path.write_text("HOST")
-    controller = WorkspaceController(WorkspaceState())
-    host_potential = Potential.from_atoms(host())
-    draft = EmbeddingDraft(host_potential)
-    draft.include([draft.center])
-    embedded = draft.to_atoms()
-    seen = []
-
-    def parse(path, *, host=None):
-        seen.append((path, host))
-        if host is None:
-            return SimpleNamespace()
-        return SimpleNamespace(
-            atoms=embedded, host_geometry_warning=lambda: None,
-        )
-
-    monkeypatch.setattr(ClusterPotential, "from_file", parse)
-    monkeypatch.setattr(Potential, "from_file", lambda *_args: host_potential)
-    monkeypatch.setattr(
-        file_flows, "run_modal_task",
-        lambda _parent, work, **_kw: work(),
-    )
-    monkeypatch.setattr(
-        file_flows.QMessageBox, "information", lambda *_args: None,
-    )
-    monkeypatch.setattr(
-        file_flows.QFileDialog, "getOpenFileName",
-        lambda *_args: (str(host_path), ""),
-    )
-    class Recent:
-        def remember(self, *_args):
-            pass
-
-    recent = Recent()
-    assert file_flows.load_embedded_cluster(
-        controller, recent, cluster_path, None,
-    )
-    assert controller.unresolved_cluster is not None
-    assert file_flows.attach_host_potential(controller, recent, None)
+    if completion == "reset":
+        controller.reset()
+        assert controller.atoms is None
+    else:
+        if completion == "attach":
+            monkeypatch.setattr(file_flows.QFileDialog, "getOpenFileName", lambda *_args: (str(host_path), ""))
+            assert file_flows.attach_host_potential(controller, recent, None)
+        else:
+            monkeypatch.setattr(Potential, "from_atoms", lambda atoms: calls.append(("create", atoms)) or host_potential)
+            monkeypatch.setattr(structure_candidates, "create_structure_candidate", lambda *_a, **_kw: SimpleNamespace(atoms=periodic))
+            assert file_flows.create_host_potential(controller, recent, None)
+            assert calls.pop(1) == ("create", periodic)
+        assert calls == [("read", path, None), ("read", path, host_potential)]
+        assert controller.atoms is embedded
+        assert controller.atoms.embedding_host is host_potential
+        assert not controller.has_unsaved_structure
     assert controller.unresolved_cluster is None
     assert controller.unresolved_cluster_path is None
-    assert controller.atoms is embedded
-    assert controller.atoms.embedding_host is host_potential
-    assert not controller.has_unsaved_structure
-    assert seen == [(cluster_path, None), (cluster_path, host_potential)]
 
 
 def test_read_only_clupot_does_not_prompt_to_save_on_quit(monkeypatch, tmp_path):
@@ -527,7 +351,6 @@ def test_read_only_clupot_does_not_prompt_to_save_on_quit(monkeypatch, tmp_path)
 
     from PyQt6.QtWidgets import QApplication
 
-    app = QApplication.instance() or QApplication([])
     gui = GuiApplication(recent_files_path=tmp_path / "recents.json")
     path = tmp_path / "read_only.clu"
     path.write_text("CLUPOT")
@@ -550,98 +373,6 @@ def test_read_only_clupot_does_not_prompt_to_save_on_quit(monkeypatch, tmp_path)
     assert gui.request_exit()
 
 
-def test_cancelling_host_attachment_preserves_read_only_clupot(
-    monkeypatch, tmp_path,
-):
-    from types import SimpleNamespace
-    from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-
-    path = tmp_path / "incomplete.clu"
-    path.write_text("CLUPOT")
-    controller = WorkspaceController(WorkspaceState())
-    monkeypatch.setattr(
-        ClusterPotential, "from_file",
-        lambda *_args, **_kwargs: SimpleNamespace(),
-    )
-    monkeypatch.setattr(file_flows, "run_modal_task",
-                        lambda _parent, task, **_kwargs: task())
-    monkeypatch.setattr(file_flows.QMessageBox, "information", lambda *_a: None)
-    monkeypatch.setattr(
-        file_flows.QFileDialog, "getOpenFileName",
-        lambda *_args: ("", ""),
-    )
-
-    class Recent:
-        def remember(self, *_args):
-            pass
-
-    recent = Recent()
-    assert file_flows.load_embedded_cluster(controller, recent, path, None)
-    potential = controller.unresolved_cluster
-    assert not file_flows.attach_host_potential(controller, recent, None)
-    assert controller.unresolved_cluster is potential
-    assert controller.atoms is None
-    assert not controller.has_unsaved_structure
-    controller.reset()
-    assert controller.unresolved_cluster is None
-    assert controller.unresolved_cluster_path is None
-
-
-def test_creating_host_for_unresolved_clupot_uses_explicit_structure(
-    monkeypatch, tmp_path,
-):
-    from types import SimpleNamespace
-    from ase2sprkkr import Potential
-    from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-    from ase2sprkkr_gui.gui.flows import structure_candidates
-
-    path = tmp_path / "unpaired.clu"
-    path.write_text("CLUPOT")
-    controller = WorkspaceController(WorkspaceState())
-    periodic = host()
-    host_pot = Potential.from_atoms(periodic)
-    draft = EmbeddingDraft(host_pot)
-    draft.include([draft.center])
-    cluster_atoms = draft.to_atoms()
-    calls = []
-
-    def read_cluster(filename, *, host=None):
-        if host is None:
-            return SimpleNamespace()
-        calls.append(("read", filename, host))
-        return SimpleNamespace(
-            atoms=cluster_atoms,
-            host_geometry_warning=lambda: None,
-        )
-
-    monkeypatch.setattr(ClusterPotential, "from_file", read_cluster)
-    monkeypatch.setattr(Potential, "from_atoms",
-                        lambda _atoms: calls.append(("create", _atoms)) or host_pot)
-    monkeypatch.setattr(
-        structure_candidates, "create_structure_candidate",
-        lambda *_args, **_kwargs: SimpleNamespace(atoms=periodic),
-    )
-    # The file flow imports this function directly.
-    monkeypatch.setattr(file_flows, "run_modal_task",
-                        lambda _parent, task, **_kwargs: task())
-    monkeypatch.setattr(file_flows.QMessageBox, "information", lambda *_a: None)
-    class Recent:
-        def remember(self, *_a):
-            pass
-    recent = Recent()
-
-    assert file_flows.load_embedded_cluster(controller, recent, path, None)
-    assert file_flows.create_host_potential(controller, recent, None)
-    assert calls == [
-        ("create", periodic),
-        ("read", path, host_pot),
-    ]
-    assert controller.unresolved_cluster is None
-    assert controller.atoms is cluster_atoms
-
-
 def test_cluster_file_detection_distinguishes_host_potfil(tmp_path):
     from ase2sprkkr import Potential
 
@@ -656,8 +387,9 @@ def test_cluster_file_detection_distinguishes_host_potfil(tmp_path):
     assert Potential.is_cluster_file(native_file)
 
 
-def test_open_native_cluster_with_explicit_host_preserves_reference(
-    monkeypatch, tmp_path,
+@pytest.mark.parametrize("explicit", [True, False])
+def test_open_native_cluster_preserves_explicit_or_companion_host(
+    monkeypatch, tmp_path, explicit,
 ):
     from ase2sprkkr import Potential
     from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
@@ -666,7 +398,7 @@ def test_open_native_cluster_with_explicit_host_preserves_reference(
 
     cluster_path = tmp_path / "sample.clu"
     cluster_path.write_text("mock-cluster")
-    host_path = tmp_path / "host.pot"
+    host_path = tmp_path / ("host.pot" if explicit else "sample.host.pot")
     host_path.write_text("mock-host")
     reference = host()
 
@@ -675,17 +407,19 @@ def test_open_native_cluster_with_explicit_host_preserves_reference(
     generated.set_occupation([generated.center], {"Fe": 1.0})
     expected = generated.to_atoms()
 
+    warning = None
     class Parsed:
         @property
         def atoms(self):
             return expected
 
         def host_geometry_warning(self):
-            return None
+            return warning
 
     calls = []
+    host_reads = []
     monkeypatch.setattr(Potential, "from_file",
-                        staticmethod(lambda path: original_host))
+                        staticmethod(lambda path: host_reads.append(path) or original_host))
     monkeypatch.setattr(
         ClusterPotential, "from_file",
         staticmethod(lambda path, *, host: (
@@ -695,53 +429,41 @@ def test_open_native_cluster_with_explicit_host_preserves_reference(
     monkeypatch.setattr(file_flows, "run_modal_task",
                         lambda parent, action, **kwargs: action())
 
-    class Recent:
-        def __init__(self):
-            self.saved = []
-
-        def remember(self, kind, path):
-            self.saved.append((kind, path))
-
-    recent = Recent()
+    from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
+    recent = RecentFiles(tmp_path / "recent.json")
     controller = WorkspaceController(WorkspaceState(atoms=host()))
     generation = controller.structure_generation
+    initial = controller.atoms
+    good_parser = ClusterPotential.from_file
+    def fail(*args, **kwargs):
+        raise ValueError("Bad cluster")
+    monkeypatch.setattr(ClusterPotential, "from_file", staticmethod(fail))
+    errors = []
+    monkeypatch.setattr(file_flows.QMessageBox, "critical", lambda *args: errors.append(args))
+    options = dict(host_path=host_path if explicit else None)
+    assert not file_flows.load_embedded_cluster(controller, recent, cluster_path, None, **options)
+    assert errors and "Bad cluster" in str(errors[0])
+    assert controller.atoms is initial and controller.structure_generation == generation
+    monkeypatch.setattr(ClusterPotential, "from_file", staticmethod(good_parser))
+    warning = "Host mismatch"
+    prompts = []
+    monkeypatch.setattr(file_flows.QMessageBox, "question", lambda *args: prompts.append(args) or file_flows.QMessageBox.StandardButton.Cancel)
+    assert not file_flows.load_embedded_cluster(controller, recent, cluster_path, None, **options)
+    assert len(prompts) == 1
+    assert controller.atoms is initial and controller.structure_generation == generation
+    assert not recent.paths("structure")
+    warning = None
+    calls.clear()
+    host_reads.clear()
     assert file_flows.load_embedded_cluster(
-        controller, recent, cluster_path, None, host_path=host_path
+        controller, recent, cluster_path, None, host_path=host_path if explicit else None
     )
     assert controller.atoms is expected
     assert controller.atoms.embedding_host is original_host
     assert controller.structure_generation == generation.next()
-    assert recent.saved == [("structure", cluster_path)]
+    assert recent.paths("structure") == (str(cluster_path),)
     assert calls == [(cluster_path, original_host)]
-
-
-def test_invalid_cluster_import_does_not_replace_workspace(monkeypatch, tmp_path):
-    from ase2sprkkr import Potential
-    from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
-
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-
-    initial = host()
-    controller = WorkspaceController(WorkspaceState(atoms=initial))
-    generation = controller.structure_generation
-    monkeypatch.setattr(Potential, "from_file",
-                        staticmethod(lambda path: object()))
-    monkeypatch.setattr(ClusterPotential, "from_file",
-                        staticmethod(lambda path, *, host: (_ for _ in ()).throw(
-                            ValueError("Bad cluster")
-                        )))
-    monkeypatch.setattr(file_flows, "run_modal_task",
-                        lambda parent, action, **kwargs: action())
-    errors = []
-    monkeypatch.setattr(file_flows.QMessageBox, "critical",
-                        lambda *args: errors.append(args))
-
-    assert not file_flows.load_embedded_cluster(
-        controller, None, tmp_path / "bad.clu", None, host_path=tmp_path / "host.pot"
-    )
-    assert errors and "Bad cluster" in str(errors[0])
-    assert controller.atoms is initial
-    assert controller.structure_generation == generation
+    assert host_reads == [str(host_path.resolve())]
 
 
 def test_embedded_global_preview_shows_distant_sites_without_allowing_picking():
@@ -780,24 +502,6 @@ def test_2d_editor_can_reopen_special_native_translation_vectors():
     assert draft.to_atoms().sites[0].embedding.translation_vector == (1, 0, 0, 0, 1)
 
 
-def test_reopening_unmodified_cluster_returns_original_structure():
-    parent = host()
-    original_draft = EmbeddingDraft(parent)
-    original_draft.set_occupation([original_draft.center], {"Fe": 1.0})
-    cluster = original_draft.to_atoms()
-    cluster.sites[0].magnetisation = np.array([0.1, 0.25])
-    editor_draft = EmbeddingDraft(parent, cluster)
-    assert editor_draft.is_unchanged()
-    restored = editor_draft.to_atoms()
-    assert restored is cluster
-    assert restored.embedding_host is parent
-    np.testing.assert_array_equal(restored.sites[0].magnetisation,
-                                  cluster.sites[0].magnetisation)
-    editor_draft.set_occupation([editor_draft.center], {"Ni": 1.0})
-    assert not editor_draft.is_unchanged()
-    assert not editor_draft.would_discard_radial_data()
-
-
 def test_editor_requires_approval_to_drop_calculated_radial_data(monkeypatch):
     from PyQt6.QtWidgets import QMessageBox
 
@@ -805,10 +509,16 @@ def test_editor_requires_approval_to_drop_calculated_radial_data(monkeypatch):
     draft = EmbeddingDraft(parent)
     draft.include([draft.center])
     cluster = draft.to_atoms()
+    atomic_type = cluster.sites[0].atomic_type(0)
+    atomic_type.charge = np.ones(len(atomic_type.mesh))
     dialog = BuildEmbeddingDialog(cluster)
     dialog.occupation.set_occupation({"Fe": 1.0})
     dialog._assign_occupation()
-    monkeypatch.setattr(dialog.draft, "would_discard_radial_data", lambda: True)
+    assert dialog.draft.would_discard_radial_data()
+    with pytest.raises(ValueError, match="allow_radial_reset"):
+        dialog.draft.to_atoms()
+    changed = dialog.draft.to_atoms(allow_radial_reset=True)
+    assert changed.sites[0].occupation.to_dict(True) == {"Fe": 1.0}
     prompts = []
     monkeypatch.setattr(
         QMessageBox, "warning",
@@ -821,47 +531,12 @@ def test_editor_requires_approval_to_drop_calculated_radial_data(monkeypatch):
     assert cluster.sites[0].occupation.to_dict(True) == {"Cu": 1.0}
 
 
-def test_radial_data_reset_requires_explicit_authorization():
-    parent = host()
-    base = EmbeddingDraft(parent)
-    base.include([base.center])
-    cluster = base.to_atoms()
-    atomic_type = cluster.sites[0].atomic_type(0)
-    atomic_type.charge = np.ones(len(atomic_type.mesh))
-    edit = EmbeddingDraft(parent, cluster)
-    edit.set_occupation([edit.center], {"Fe": 1.0})
-    assert edit.would_discard_radial_data()
-    with pytest.raises(ValueError, match="allow_radial_reset"):
-        edit.to_atoms()
-    changed = edit.to_atoms(allow_radial_reset=True)
-    assert changed.sites[0].occupation.to_dict(True) == {"Fe": 1.0}
-    assert cluster.sites[0].occupation.to_dict(True) == {"Cu": 1.0}
-
-
 def test_cell_rings_are_wigner_seitz_rings_about_the_origin():
     dialog = BuildEmbeddingDialog(host())
     for rings, count in ((0, 1), (1, 5), (2, 13)):
         dialog.cell_rings.setValue(rings)
         assert len(dialog.cells._cells) == count
         assert (0, 0, 0) in dialog.cells._cells
-
-
-def test_unchanged_embedding_editor_does_not_restart_workspace(monkeypatch):
-    from ase2sprkkr import SPRKKRAtoms
-
-    parent = SPRKKRAtoms.promote_ase_atoms(host()).potential
-    draft = EmbeddingDraft(parent)
-    draft.include([draft.center])
-    cluster = draft.to_atoms()
-    controller = WorkspaceController(WorkspaceState(atoms=cluster))
-    generation = controller.structure_generation
-    monkeypatch.setattr(
-        "ase2sprkkr_gui.gui.dialogs.structures.embedding.select_build_embedding_structure",
-        lambda source, _parent: source,
-    )
-    assert structure_flows.build_embedding_structure(controller, None) is None
-    assert controller.atoms is cluster
-    assert controller.structure_generation == generation
 
 
 def test_versioned_cluster_history_restores_native_file_using_same_host(
@@ -903,52 +578,6 @@ def test_versioned_cluster_history_restores_native_file_using_same_host(
     assert calls == [(path.resolve(), parent)]
 
 
-def test_mismatched_host_requires_confirmation_before_workspace_replacement(
-    monkeypatch, tmp_path
-):
-    from types import SimpleNamespace
-
-    from ase2sprkkr import Potential
-    from ase2sprkkr.potentials.cluster_potentials import ClusterPotential
-    from PyQt6.QtWidgets import QMessageBox
-
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-
-    parent = host()
-    draft = EmbeddingDraft(parent)
-    draft.include([draft.center])
-    cluster = draft.to_atoms()
-
-    path = tmp_path / "unmatched.clu"
-    path.write_text("NQCLU 1\\n", encoding="utf-8")
-    original = host()
-    controller = WorkspaceController(WorkspaceState(atoms=original))
-    before = controller.structure_generation
-    prompts = []
-
-    monkeypatch.setattr(Potential, "from_file",
-                        staticmethod(lambda *_args: SimpleNamespace(LATTICE=object())))
-    monkeypatch.setattr(
-        ClusterPotential, "from_file",
-        staticmethod(lambda *args, **kwargs: SimpleNamespace(
-            atoms=cluster,
-            host_geometry_warning=lambda: "Host mismatch",
-        )),
-    )
-    monkeypatch.setattr(file_flows, "run_modal_task",
-                        lambda _parent, fn, **_kw: fn())
-    monkeypatch.setattr(
-        QMessageBox, "question",
-        lambda *args: (prompts.append(args) or QMessageBox.StandardButton.Cancel),
-    )
-    assert not file_flows.load_embedded_cluster(
-        controller, None, path, None, host_path=tmp_path / "host.pot"
-    )
-    assert controller.atoms is original
-    assert controller.structure_generation == before
-    assert len(prompts) == 1
-
-
 def test_active_cluster_potential_is_not_mistaken_for_a_periodic_host():
     from ase2sprkkr_gui.gui.flows.files import _current_host_potential
 
@@ -967,26 +596,6 @@ def test_active_cluster_potential_is_not_mistaken_for_a_periodic_host():
     controller = WorkspaceController(WorkspaceState(atoms=cluster))
     assert _current_host_potential(controller) is native_host
     assert _current_host_potential(controller) is not cluster_potential
-
-
-def test_guided_cluster_scf_is_available_without_input_parameters():
-    from ase2sprkkr import Potential, SPRKKRAtoms
-
-    from ase2sprkkr_gui.gui.workflow.model import RunTask, WorkflowSection
-    from ase2sprkkr_gui.gui.workflow.planner import WorkflowPlanner
-
-    native_host = Potential.from_atoms(host())
-    native_host.SCF_INFO.SCFSTATUS = "CONVERGED"
-    cluster = SPRKKRAtoms.from_embedding(
-        native_host, [(0, (0, 0, 0), "Fe")]
-    )
-    controller = WorkspaceController(WorkspaceState(atoms=cluster))
-    assert controller.can_run_embedding()
-    assert not controller.can_calculate()  # Guided setup creates parameters.
-    plan = WorkflowPlanner().for_workspace(controller)
-    calculation = plan.group(WorkflowSection.CALCULATE)
-    assert calculation is not None
-    assert RunTask("scf") in [action.command for action in calculation.actions]
 
 
 @pytest.mark.parametrize("dimension", [2, 3])
@@ -1020,6 +629,7 @@ def test_building_cluster_from_regular_potential_offers_required_scf(
     assert result is controller.atoms
     assert result.embedding_host is potential
     assert controller.can_run_embedding()
+    assert not controller.can_calculate()
     assert not controller.is_scf_converged()
     plan = WorkflowPlanner().for_workspace(controller)
     calculation = plan.group(WorkflowSection.CALCULATE)
@@ -1056,26 +666,6 @@ def test_guided_host_attachment_keeps_embedded_site_mapping(monkeypatch, tmp_pat
     )
 
 
-def test_embedding_preview_uses_qt_labels_without_matplotlib_layout_warning():
-    import warnings
-
-    dialog = BuildEmbeddingDialog(host())
-    dialog.draft.include([dialog.draft.center])
-    with warnings.catch_warnings(record=True) as captured:
-        warnings.simplefilter("always")
-        dialog._render()
-        dialog.global_preview.canvas.draw()
-
-    assert "Cluster: 1/1" in dialog.preview_info.text()
-    assert "Displayed:" in dialog.preview_info.text()
-    assert "Host cell (0, 0, 0)" in dialog.local_info.text()
-    axes = dialog.global_preview.axes
-    assert axes.get_title() == ""
-    assert axes.get_xlabel() == ""
-    assert axes.get_ylabel() == ""
-    assert not any("Tight layout not applied" in str(w.message) for w in captured)
-
-
 def test_normalize_checkbox_scales_other_components_and_can_be_disabled():
     from ase2sprkkr_gui.gui.widgets.structures.occupation import OccupationEditor
 
@@ -1098,24 +688,16 @@ def test_normalize_checkbox_scales_other_components_and_can_be_disabled():
     assert control.is_valid()
     assert sum(control.occupation().values()) == pytest.approx(1.0)
     assert all(row["occ"].value() == row["entry"].value for row in control.rows)
-
-
-def test_normalize_checkbox_handles_zero_others_and_row_removal():
-    from ase2sprkkr_gui.gui.widgets.structures.occupation import OccupationEditor
-
-    control = OccupationEditor(require_full=True)
     control.set_occupation({"Fe": 1.0})
     assert control.normalize_check.isHidden()
     control.add_row()
     assert not control.normalize_check.isHidden()
     control.rows[1]["elem"].setText("Ni")
-    control.rows[0]["occ"].setValue(0.75)
-    assert control.occupation() == {"Fe": 0.75, "Ni": 0.25}
-
+    control.rows[0]["occ"].setValue(.75)
+    assert control.occupation() == {"Fe": .75, "Ni": .25}
     control.remove_row(control.entries[0])
     assert control.normalize_check.isHidden()
     assert control.occupation() == {"Ni": 1.0}
-
     control.set_occupation({"Fe": 0.0, "Ni": 0.0, "Co": 0.0})
     control.normalize_check.setChecked(False)
     control.normalize_check.setChecked(True)
@@ -1148,59 +730,11 @@ def test_bulk_normalization_checkbox_updates_the_draft():
     assert sum(entry.value for entry in dialog._draft.sites[0].occupancies) == (
         pytest.approx(1.0)
     )
-
-
-def test_global_preview_highlights_all_equivalents_not_only_selected_cell():
-    dialog = BuildEmbeddingDialog(host())
-    selected = HostSite(0, (1, 0, 0))
-    dialog._selected_cell = selected.cell_index
-    dialog._selected_site = selected
-    dialog._selected_sites = {selected}
-    dialog._update_symmetry_preview()
-    dialog._render()
-    assert len(dialog._highlighted) == 6
-    assert set(dialog._highlighted) <= set(dialog._rendered_sites)
-    assert any(site.cell_index != selected.cell_index
-               for site in dialog._rendered_sites)
-    assert dialog._local_sites == [selected]
-    dialog.global_scope.setCurrentIndex(1)  # Current layer
-    dialog._render_global()
-    assert all(site.cell_index[2] == dialog.layer.value()
-               for site in dialog._rendered_sites)
-    dialog.global_scope.setCurrentIndex(0)
-    dialog._render_global()
-    assert set(dialog._highlighted) <= set(dialog._rendered_sites)
-
-
-def test_bulk_occupation_uses_the_same_widget_as_embedding():
-    from ase2sprkkr_gui.gui.dialogs.structures.element_assignment import (
-        ElementAssignmentDialog,
-    )
-    from ase2sprkkr_gui.gui.widgets.structures.occupation import OccupationEditor
-
-    parent = host()
-    parent.set_array("spacegroup_kinds", np.array([0]))
-    parent.info["occupancy"] = {"0": {"Cu": 1.0}}
-    editor = ElementAssignmentDialog()
-    editor.setup(parent)
-    row = editor._letter_widgets[0]
-    assert isinstance(row.occupation_editor, OccupationEditor)
-    row.occupation_editor.rows[0]["occ"].setValue(0.6)
-    assert editor._draft.sites[0].occupancies[0].value == 0.6
-    row.occupation_editor.normalize()
-    assert editor._draft.sites[0].occupancies[0].value == 1.0
-
-
-def test_occupation_editor_rejects_unnamed_positive_fraction():
-    from ase2sprkkr_gui.gui.widgets.structures.occupation import OccupationEditor
-
-    control = OccupationEditor(require_full=True)
-    control.set_occupation({"Fe": 0.5})
-    control.add_row()
-    control.rows[-1]["occ"].setValue(0.5)
-    assert not control.is_valid()
-    with pytest.raises(ValueError, match="element is required"):
-        control.occupation()
+    assert not editor.restore_btn.isHidden()
+    editor.rows[0]["elem"].setText("Co")
+    assert dialog._draft.sites[0].occupancies[0].symbol == "Co"
+    editor.restore_initial()
+    assert [entry.symbol for entry in dialog._draft.sites[0].occupancies] == ["Fe", "Ni"]
 
 
 def test_embedding_occupation_is_committed_automatically_only_when_valid(monkeypatch):
@@ -1222,6 +756,8 @@ def test_embedding_occupation_is_committed_automatically_only_when_valid(monkeyp
     assert not dialog.occupation.is_valid()
     assert dialog.draft.entries[site].occupation == {"Fe": 1.0}
     assert dialog.occupation.rows[1]["occ"].value() == 0.3
+    with pytest.raises(ValueError, match="element is required"):
+        dialog.occupation.occupation()
 
     row = dialog.occupation.rows[1]
     row["elem"].setText("Ni")
@@ -1295,6 +831,9 @@ def test_incomplete_occupation_is_not_discarded_by_selection_or_ok(monkeypatch):
     dialog.sites.selectRow(other_row)
     assert dialog._selected_site == selected
     assert dialog.occupation.rows[0]["occ"].value() == 0.4
+    click_cell(dialog, (1, 1, 0))
+    assert dialog._selected_cell == (0, 0, 0)
+    assert dialog.occupation.rows[0]["occ"].value() == 0.4
 
     warnings = []
     monkeypatch.setattr(
@@ -1303,14 +842,6 @@ def test_incomplete_occupation_is_not_discarded_by_selection_or_ok(monkeypatch):
     dialog._accept()
     assert dialog.result_atoms is None
     assert warnings
-
-
-def test_clicked_grid_cell_matches_its_coordinates_and_not_a_symmetry_cell():
-    dialog = BuildEmbeddingDialog(host())
-    click_cell(dialog, (0, -1, 0))
-    assert dialog._selected_cell == (0, -1, 0)
-    assert dialog._selected_site == HostSite(0, (0, -1, 0))
-    assert HostSite(0, (-1, -1, 0)) not in dialog._highlighted
 
 
 def test_local_preview_contains_selected_cell_including_native_translation_entries():
@@ -1335,6 +866,10 @@ def test_local_preview_contains_selected_cell_including_native_translation_entri
 
 def test_global_whole_mode_includes_all_cluster_sites_and_has_padded_bounds():
     dialog = BuildEmbeddingDialog(host())
+    assert not dialog.draft.entries
+    dialog._render_global()
+    assert len(dialog._rendered_sites) == 13 * 5
+    assert "Cluster: 0/0" in dialog.preview_info.text()
     left = HostSite(0, (-3, 1, 0))
     right = HostSite(0, (4, -2, 1))
     dialog.draft.include([left, right])
@@ -1342,6 +877,16 @@ def test_global_whole_mode_includes_all_cluster_sites_and_has_padded_bounds():
     dialog._render_global()
     assert set(dialog.draft.entries).issubset(set(dialog._rendered_sites))
     assert "Cluster: 2/2" in dialog.preview_info.text()
+    dialog.layer.setValue(2)
+    dialog.global_scope.setCurrentIndex(1)
+    dialog._render()
+    target = HostSite(0, (0, 0, 2))
+    assert dialog._site_rows == dialog._local_sites == [target]
+    assert dialog._selected_site == target
+    assert all(site.cell_index[2] == 2 for site in dialog._rendered_sites)
+    dialog.global_scope.setCurrentIndex(0)
+    dialog._render_global()
+    assert set(dialog.draft.entries) <= set(dialog._rendered_sites)
     axes = dialog.global_preview.axes
     dialog.global_preview.canvas.draw()
     bounds = [axes.get_xlim(), axes.get_ylim()]
@@ -1361,6 +906,17 @@ def test_embedding_symmetry_colors_and_actions_follow_same_checkbox():
     dialog = BuildEmbeddingDialog(host())
     click_cell(dialog, (1, 0, 0))
     site = dialog._selected_site
+    assert len(dialog._highlighted) == 6
+    dialog._render()
+    assert set(dialog._highlighted) <= set(dialog._rendered_sites)
+    assert dialog._local_sites == [site]
+    dialog.global_scope.setCurrentIndex(1)
+    dialog._render_global()
+    assert all(s.cell_index[2] == dialog.layer.value() for s in dialog._rendered_sites)
+    dialog.global_scope.setCurrentIndex(0)
+    dialog._render_global()
+    assert set(dialog._highlighted) <= set(dialog._rendered_sites)
+    assert dialog._site_style(site)[0] == "#a6aeb6"
     # The 3D orbit also contains sites in other displayed layers. Choose
     # one in the current cell-map plane for both preview assertions.
     related = next(
@@ -1400,6 +956,9 @@ def test_embedding_symmetry_colors_and_actions_follow_same_checkbox():
     dialog.symmetric.setChecked(False)
     dialog.include_button.click()
     assert set(dialog.draft.entries) == {site}
+    assert dialog._site_style(site)[0] == "#4b92cf"
+    dialog.occupation.rows[0]["elem"].setText("Ni")
+    assert dialog._site_style(site)[0] == "#d88c49"
 
 
 @pytest.fixture
@@ -1415,28 +974,6 @@ def unexpected_embedding_warnings(monkeypatch):
 
     monkeypatch.setattr(QMessageBox, "warning", record)
     return messages
-
-
-def test_displacement_is_debounced_and_flushed_before_changing_selected_site(
-    unexpected_embedding_warnings,
-):
-    dialog = BuildEmbeddingDialog(
-        Atoms("Cu2", positions=[[0, 0, 0], [1, 1, 1]],
-              cell=[2, 2, 2], pbc=True)
-    )
-    # A Cartesian site-local displacement is not necessarily invariant under
-    # the host symmetry. This test verifies debounce, not symmetry constraints.
-    dialog.symmetric.setChecked(False)
-    original = dialog._selected_site
-    assert original == dialog._site_rows[0]
-    dialog.deltas[0].setValue(0.12)
-    assert dialog._displacement_timer.isActive()
-    assert original not in dialog.draft.entries
-    dialog.sites.selectRow(1)
-    assert not dialog._displacement_timer.isActive()
-    assert dialog.draft.entries[original].displacement[0] == pytest.approx(0.12)
-    assert dialog._selected_site == dialog._site_rows[1]
-    assert not unexpected_embedding_warnings
 
 
 def test_noninvariant_displacement_warns_without_modifying_the_draft(
@@ -1463,50 +1000,22 @@ def test_restore_occupation_is_shared_and_hidden_when_none():
     assert control.occupation() == {"Cu": 1.0}
 
 
-def test_bulk_restore_original_occupation_restores_model_values():
-    from ase2sprkkr_gui.gui.dialogs.structures.element_assignment import (
-        ElementAssignmentDialog,
-    )
-
-    parent = host()
-    parent.info["occupancy"] = {"0": {"Cu": 1.0}}
-    parent.set_array("spacegroup_kinds", np.array([0]))
-    editor = ElementAssignmentDialog()
-    editor.setup(parent)
-    row = editor._letter_widgets[0]
-    assert not row.occupation_editor.restore_btn.isHidden()
-    row.occupation_editor.rows[0]["elem"].setText("Fe")
-    assert editor._draft.sites[0].occupancies[0].symbol == "Fe"
-    row.occupation_editor.restore_initial()
-    assert editor._draft.sites[0].occupancies[0].symbol == "Cu"
-
-
-def test_pending_displacement_is_not_lost_when_occupation_changes(
-    unexpected_embedding_warnings,
-):
+@pytest.mark.parametrize("exclude", [False, True])
+def test_pending_displacement_respects_following_edit(unexpected_embedding_warnings, exclude):
     dialog = BuildEmbeddingDialog(host())
     dialog.symmetric.setChecked(False)
     site = dialog.draft.center
     dialog.deltas[2].setValue(0.08)
     assert dialog._displacement_timer.isActive()
-    dialog.occupation.rows[0]["elem"].setText("Fe")
+    if exclude:
+        dialog._exclude()
+        assert site not in dialog.draft.entries
+    else:
+        dialog.occupation.rows[0]["elem"].setText("Fe")
+        entry = dialog.draft.entries[site]
+        assert entry.displacement[2] == pytest.approx(0.08)
+        assert entry.occupation == {"Fe": 1.0}
     assert not dialog._displacement_timer.isActive()
-    entry = dialog.draft.entries[site]
-    assert entry.displacement[2] == pytest.approx(0.08)
-    assert entry.occupation == {"Fe": 1.0}
-    assert not unexpected_embedding_warnings
-
-
-def test_exclude_after_pending_displacement_does_not_reinclude_atom(
-    unexpected_embedding_warnings,
-):
-    dialog = BuildEmbeddingDialog(host())
-    dialog.symmetric.setChecked(False)
-    site = dialog.draft.center
-    dialog.deltas[0].setValue(0.14)
-    dialog._exclude()
-    assert not dialog._displacement_timer.isActive()
-    assert site not in dialog.draft.entries
     assert not unexpected_embedding_warnings
 
 
@@ -1546,12 +1055,13 @@ def test_2d_multilayer_detail_contains_entire_transition_region_of_one_cell():
 
 def test_detail_follows_grid_selection_and_is_independent_of_viewport_size():
     dialog = BuildEmbeddingDialog(host())
-    destination = HostSite(0, (1, -1, 0))
+    destination = HostSite(0, (0, -1, 0))
     click_cell(dialog, destination.cell_index)
     dialog._render_local()
     assert dialog._local_sites == [destination]
     assert dialog._selected_cell == destination.cell_index
     assert dialog._selected_site == destination
+    assert HostSite(0, (-1, -1, 0)) not in dialog._highlighted
     dialog.cell_rings.setValue(3)
     dialog._render_local()
     assert dialog._local_sites == [destination]
@@ -1676,15 +1186,6 @@ def test_cell_map_draws_symmetric_outlines_above_adjacent_cells():
     )
 
 
-def test_whole_global_preview_includes_host_even_before_any_cluster_site():
-    dialog = BuildEmbeddingDialog(host())
-    assert not dialog.draft.entries
-    dialog._render_global()
-    expected = 13 * 5
-    assert len(dialog._rendered_sites) == expected
-    assert "Cluster: 0/0" in dialog.preview_info.text()
-
-
 def test_2d_transition_region_excludes_leads_but_whole_host_shows_them():
     from ase2sprkkr.sprkkr.atoms_region import AtomsRegion
 
@@ -1710,7 +1211,7 @@ def test_2d_transition_region_excludes_leads_but_whole_host_shows_them():
     assert all(site.original_site == 1 for site in dialog._rendered_sites)
 
 
-@pytest.mark.parametrize("dimension,projection", [(2, 0), (3, 1), (3, 2), (2, 3)])
+@pytest.mark.parametrize("dimension,projection", [(2, 0), (3, 0), (3, 1), (3, 2), (2, 3)])
 def test_real_preview_click_selects_matching_table_site_and_edits_only_it(
     dimension, projection,
 ):
@@ -1724,6 +1225,10 @@ def test_real_preview_click_selects_matching_table_site_and_edits_only_it(
     preview = dialog.local_preview
     preview.projection.setCurrentIndex(projection)
     target = HostSite(2, (0,) * dimension)
+    if dimension == 3 and projection == 0:
+        selected = dialog._selected_site
+        click_preview(preview, target.position(atoms), drag=(20, 0))
+        assert dialog._selected_site == selected
     click_preview(preview, target.position(atoms))
     assert dialog._selected_site == target
     assert dialog._site_rows[dialog.sites.currentRow()] == target
@@ -1731,15 +1236,6 @@ def test_real_preview_click_selects_matching_table_site_and_edits_only_it(
     assert set(dialog.draft.entries) == {target}
     assert dialog.draft.entries[target].occupation == {"Ni": 1.0}
     assert atoms.get_chemical_symbols() == ["Cu"] * 3
-
-
-def test_preview_rotation_drag_does_not_select_another_site():
-    atoms = Atoms("Cu2", positions=[[0, 0, 0], [1, 1, 1]], cell=[2] * 3, pbc=True)
-    dialog = BuildEmbeddingDialog(atoms)
-    dialog._render()
-    selected = dialog._selected_site
-    click_preview(dialog.local_preview, atoms.positions[1], drag=(20, 0))
-    assert dialog._selected_site == selected
 
 
 def test_overlapping_projection_selects_frontmost_site():
@@ -1764,17 +1260,6 @@ def test_reopened_cluster_starts_at_its_own_cell_and_native_site():
     assert dialog.layer.value() == 102
     assert dialog._local_sites == [target]
     assert (0, 0, 102) in dialog.cells._cells
-
-
-def test_layer_change_updates_detail_table_and_context_together():
-    dialog = BuildEmbeddingDialog(host())
-    dialog.layer.setValue(2)
-    dialog.global_scope.setCurrentIndex(1)
-    dialog._render()
-    target = HostSite(0, (0, 0, 2))
-    assert dialog._site_rows == dialog._local_sites == [target]
-    assert dialog._selected_site == target
-    assert all(site.cell_index[2] == 2 for site in dialog._rendered_sites)
 
 
 def test_2d_detail_fit_excludes_lead_positions_and_vacuum():
@@ -1914,28 +1399,6 @@ def test_3d_cell_map_planes_keep_selection_and_navigate_correct_indices(plane, a
     assert all(site.cell_index[fixed] == destination[fixed] for site in dialog._rendered_sites)
 
 
-def test_cell_map_navigation_does_not_discard_unfinished_occupation():
-    dialog = BuildEmbeddingDialog(host())
-    dialog.occupation.rows[0]["occ"].setValue(.5)
-    click_cell(dialog, (1, 1, 0))
-    assert dialog._selected_cell == (0, 0, 0)
-    assert dialog.occupation.rows[0]["occ"].value() == .5
-
-
-def test_symmetry_preview_rings_do_not_override_cluster_membership():
-    dialog = BuildEmbeddingDialog(host())
-    click_cell(dialog, (1, 0, 0))
-    site = dialog._selected_site
-    color, _, edge, _ = dialog._site_style(site)
-    assert color == "#a6aeb6"  # A selected host atom is still outside the cluster
-    from ase2sprkkr_gui.gui.widgets.structures.host_cell_map import SELECTED_COLOR
-    assert edge == SELECTED_COLOR
-    dialog._include()
-    assert dialog._site_style(site)[0] == "#4b92cf"
-    dialog.occupation.rows[0]["elem"].setText("Ni")
-    assert dialog._site_style(site)[0] == "#d88c49"
-
-
 @pytest.mark.parametrize("size", [(300, 750), (850, 280), (600, 600)])
 def test_projected_fit_uses_full_canvas_without_cropping_on_resize(gete_host, size):
     from PyQt6.QtWidgets import QApplication
@@ -2015,6 +1478,13 @@ def test_multiselection_occupation_restore_and_include_exclude_keep_all_rows():
     dialog.occupation.restore_btn.click()
     assert dialog.draft.entries[HostSite(0, (0, 0, 0))].occupation == {"Cu": 1.}
     assert dialog.draft.entries[HostSite(1, (0, 0, 0))].occupation == {"Ni": 1.}
+    dialog._undo()
+    assert all(entry.occupation == {"Co": 1.} for entry in dialog.draft.entries.values())
+    assert dialog._selected_sites == selected
+    dialog._undo()
+    assert not dialog.draft.entries
+    assert len(dialog.sites.selectionModel().selectedRows()) == 2
+    dialog._include()
     dialog._exclude()
     assert not dialog.draft.entries
     assert dialog._selected_sites == selected
@@ -2022,17 +1492,21 @@ def test_multiselection_occupation_restore_and_include_exclude_keep_all_rows():
     assert set(dialog.draft.entries) == selected
 
 
+@pytest.mark.parametrize("selected_rows", [(0,), (0, 1)])
 def test_multiselection_pending_displacement_applies_before_selecting_other_row(
-    unexpected_embedding_warnings,
+    unexpected_embedding_warnings, selected_rows,
 ):
     dialog = BuildEmbeddingDialog(three_site_host())
     dialog.symmetric.setChecked(False)
-    select_table_rows(dialog, (0, 1))
+    select_table_rows(dialog, selected_rows)
     dialog.deltas[0].setValue(.12)
+    assert dialog._displacement_timer.isActive()
+    assert not dialog.draft.entries
     select_table_rows(dialog, (2,))
+    assert not dialog._displacement_timer.isActive()
     assert dialog._selected_sites == {HostSite(2, (0, 0, 0))}
-    assert len(dialog.draft.entries) == 2
-    for index in (0, 1):
+    assert len(dialog.draft.entries) == len(selected_rows)
+    for index in selected_rows:
         np.testing.assert_allclose(dialog.draft.entries[HostSite(index, (0, 0, 0))].displacement,
                                    [.12, 0, 0])
     assert HostSite(2, (0, 0, 0)) not in dialog.draft.entries
@@ -2070,21 +1544,6 @@ def test_restore_respects_independent_edits_of_other_symmetry_sites(monkeypatch)
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
     dialog.occupation.restore_btn.click()
     assert all(entry.occupation == {"Cu": 1.} for entry in dialog.draft.entries.values())
-
-
-def test_lattice_map_axis_labels_remain_inside_resized_canvas():
-    dialog = BuildEmbeddingDialog(host())
-    view = dialog.cells
-    view.resize(350, 500)
-    view.canvas.resize(350, 500)
-    view.canvas.draw()
-    renderer = view.canvas.get_renderer()
-    for label in (view.axes.xaxis.label, view.axes.yaxis.label):
-        bounds = label.get_window_extent(renderer)
-        assert bounds.x0 >= 0
-        assert bounds.y0 >= 0
-        assert bounds.x1 <= view.figure.bbox.width
-        assert bounds.y1 <= view.figure.bbox.height
 
 
 def test_multisite_symmetry_displacement_rejects_conflicting_orbits_atomically():

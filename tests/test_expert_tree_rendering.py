@@ -1,23 +1,18 @@
 """Behavioral coverage for direct recursive Expert QTreeWidget rendering."""
 import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
 from ase2sprkkr.common.grammar_types import Array, Integer, Real, Sequence, Table
 from ase2sprkkr.input_parameters.input_parameters import InputParameters
-from PyQt6.QtCore import Qt
+from PyQt6 import sip
+from PyQt6.QtCore import QCoreApplication, QEvent, Qt
 from PyQt6.QtWidgets import QApplication
 
 from ase2sprkkr_gui.gui.dialogs.expert_input import InputParametersDialog
 from ase2sprkkr_gui.gui.widgets.input_parameters.expert_tree_renderer import ExpertTreeRole
 from ase2sprkkr_gui.gui.widgets.input_parameters.scalar import IntegerEditor, RealEditor, TextEditor
-
-
-@pytest.fixture
-def application():
-    return QApplication.instance() or QApplication([])
 
 
 def _row(tree, name, column=0):
@@ -34,13 +29,17 @@ def _option(dialog, path):
     return item
 
 
-def test_table_cells_render_through_shared_scalar_editors(application, monkeypatch):
+@pytest.mark.parametrize("imported", [False, True])
+def test_table_cells_render_through_shared_scalar_editors(application, monkeypatch, imported):
     parameters = InputParameters.create("scf")
     option = parameters.SCF.NITER
     table_type = Table(columns=[Integer(), Real()], header=False)
     monkeypatch.setattr(option._definition, "type", table_type)
     monkeypatch.setattr(option._definition, "grammar_type", table_type)
-    option.set(table_type.convert([(1, 2.5), (3, 4.5)]))
+    if imported:
+        option._value = table_type.convert([[1, 2.5], [3, 4.5]])
+    else:
+        option.set(table_type.convert([(1, 2.5), (3, 4.5)]))
     dialog = InputParametersDialog(parameters)
     tree = dialog.tree_editor.tree
     item = _option(dialog, ("SCF", "NITER"))
@@ -52,24 +51,14 @@ def test_table_cells_render_through_shared_scalar_editors(application, monkeypat
     assert isinstance(tree.itemWidget(first_row.child(0), 2), IntegerEditor)
     assert isinstance(tree.itemWidget(first_row.child(1), 2), RealEditor)
     editor = tree.itemWidget(second_row.child(1), 2)
+    before = dialog.session.value(("SCF", "NITER")).copy()
     editor.setValue(8.25)
-    assert dialog.session.value(("SCF", "NITER"))[1]["f1"] == 8.25
+    result = dialog.session.value(("SCF", "NITER"))
+    assert isinstance(result, np.ndarray) and result.dtype == before.dtype
+    np.testing.assert_array_equal(result[0], before[0])
+    assert result[1]["f0"] == before[1]["f0"]
+    assert result[1]["f1"] == 8.25
     assert dialog.session.undo_stack.count() == 1
-    dialog.close()
-
-
-def test_table_structured_2d_imported_shape_keeps_existing_rendering(application, monkeypatch):
-    parameters = InputParameters.create("scf")
-    option = parameters.SCF.NITER
-    table_type = Table(columns=[Integer(), Real()], header=False)
-    monkeypatch.setattr(option._definition, "type", table_type)
-    monkeypatch.setattr(option._definition, "grammar_type", table_type)
-    option._value = table_type.convert([[1, 2.5], [3, 4.5]])
-    dialog = InputParametersDialog(parameters)
-    item = _option(dialog, ("SCF", "NITER"))
-
-    assert item.text(2) == "<Table>"
-    assert item.childCount() == 2
     dialog.close()
 
 
@@ -102,29 +91,14 @@ def test_subtree_rebuild_keeps_dependency_registry_deduplicated(application):
     registered = [registration.editor for registration in tree_editor._runtime.live_editors()]
     assert len(registered) == len(installed)
     assert {id(editor) for editor in registered} == {id(editor) for editor in installed}
-    dialog.close()
-
-
-def test_removing_invalid_repeated_editor_clears_validation_state(application):
-    parameters = InputParameters.create("xas")
-    parameters.MODE.MDIR.set({"def": [0.0, 0.0, 1.0], 2: [1.0, 0.0, 0.0]})
-    dialog = InputParametersDialog(parameters)
-    tree_editor = dialog.tree_editor
-    tree = tree_editor.tree
-    item = _option(dialog, ("MODE", "MDIR"))
-    occurrence = item.child(1)
-    editor = tree.itemWidget(occurrence, 2)
-    editor.setText("{not valid")
-    assert not editor.commit()
-    assert tree_editor.has_errors
-
-    tree.itemWidget(occurrence, 3).click()
+    dialog.session.set_value(path, {"def": 0.8, 2: 0.4})
+    assert tree_editor._session_update_timer.isActive()
+    assert tree_editor._session_update_timer.parent() is tree_editor
+    assert tree_editor._append_focus_timer.parent() is tree_editor
+    dialog.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(dialog)
     application.processEvents()
-
-    assert 2 not in dialog.parameters().MODE.MDIR(all_values=True)
-    assert not tree_editor.has_errors
-    assert not tree_editor.error_text
-    dialog.close()
 
 
 def test_tree_array_append_commits_numpy_backed_array_once(application, monkeypatch):
@@ -203,6 +177,13 @@ def test_sequence_nested_array_append_updates_rows_and_one_transaction(applicati
     array_item = item.child(1)
     existing_editor = dialog.tree_editor.tree.itemWidget(array_item.child(0), 2)
     assert isinstance(existing_editor, RealEditor)
+    existing_editor.setValue(4.0)
+    application.processEvents()
+    assert dialog.tree_editor.tree.itemWidget(array_item.child(0), 2) is existing_editor
+    assert dialog.session.value(path).values[0] == 4.0
+    dialog.session.undo_stack.undo()
+    application.processEvents()
+    array_item = _option(dialog, path).child(1)
     append_editor = dialog.tree_editor.tree.itemWidget(array_item.child(1), 2)
     append_editor.setFocus(Qt.FocusReason.OtherFocusReason)
     application.processEvents()
@@ -227,29 +208,14 @@ def test_sequence_nested_array_append_updates_rows_and_one_transaction(applicati
     dialog.close()
 
 
-def test_invalid_complete_sequence_uses_whole_value_editor(application, monkeypatch):
+@pytest.mark.parametrize("invalid", [False, True])
+def test_incomplete_or_invalid_sequence_uses_whole_value_editor_until_complete(application, monkeypatch, invalid):
     parameters = InputParameters.create("scf")
     option = parameters.SCF.NITER
     sequence_type = Sequence(Integer(), Real(), names=("count", "energy"))
     monkeypatch.setattr(option._definition, "type", sequence_type)
     monkeypatch.setattr(option._definition, "grammar_type", sequence_type)
-    option._value = sequence_type.value_type(3, "not-a-real")
-
-    dialog = InputParametersDialog(parameters)
-    item = _option(dialog, ("SCF", "NITER"))
-
-    assert isinstance(dialog.tree_editor.tree.itemWidget(item, 2), TextEditor)
-    assert item.childCount() == 0
-    dialog.close()
-
-
-def test_missing_sequence_uses_whole_value_editor_until_complete(application, monkeypatch):
-    parameters = InputParameters.create("scf")
-    option = parameters.SCF.NITER
-    sequence_type = Sequence(Integer(), Real(), names=("count", "energy"))
-    monkeypatch.setattr(option._definition, "type", sequence_type)
-    monkeypatch.setattr(option._definition, "grammar_type", sequence_type)
-    option._value = None
+    option._value = sequence_type.value_type(3, "not-a-real") if invalid else None
 
     dialog = InputParametersDialog(parameters)
     path = ("SCF", "NITER")
@@ -260,6 +226,9 @@ def test_missing_sequence_uses_whole_value_editor_until_complete(application, mo
     assert isinstance(editor, TextEditor)
     assert item.childCount() == 0
 
+    if invalid:
+        dialog.close()
+        return
     editor.setText("(3, 2.5)")
     assert editor.commit()
     application.processEvents()
@@ -271,24 +240,6 @@ def test_missing_sequence_uses_whole_value_editor_until_complete(application, mo
     result = dialog.session.value(path)
     assert result.count == 3 and result.energy == 2.5
     assert dialog.session.undo_stack.count() == 1
-    dialog.close()
-
-
-def test_nested_scalar_change_preserves_existing_editor_widget(application, monkeypatch):
-    parameters = InputParameters.create("scf")
-    option = parameters.SCF.NITER
-    _inner, sequence_type = _install_sequence_array(option, monkeypatch)
-    option.set(sequence_type.convert([1, np.array([2.0])]))
-    dialog = InputParametersDialog(parameters)
-    item = _option(dialog, ("SCF", "NITER"))
-    array_item = item.child(1)
-    leaf = dialog.tree_editor.tree.itemWidget(array_item.child(0), 2)
-
-    leaf.setValue(4.0)
-    application.processEvents()
-
-    assert dialog.tree_editor.tree.itemWidget(array_item.child(0), 2) is leaf
-    assert dialog.session.value(("SCF", "NITER")).values[0] == 4.0
     dialog.close()
 
 

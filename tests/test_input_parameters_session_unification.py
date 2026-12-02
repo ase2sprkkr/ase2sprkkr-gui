@@ -1,14 +1,11 @@
 """Behavioral coverage for the shared Guided/Expert transaction backend."""
 
-import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
 
 import pytest
 from ase2sprkkr.input_parameters.input_parameters import InputParameters
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QDialog
+from PyQt6.QtWidgets import QDialog
 
 from ase2sprkkr_gui.gui.dialogs import guided_input
 from ase2sprkkr_gui.gui.dialogs.expert_input import InputParametersDialog
@@ -19,11 +16,6 @@ from ase2sprkkr_gui.gui.input_parameters.session import create_input_parameters_
 from ase2sprkkr_gui.gui.input_parameters.specs.schema import field
 from ase2sprkkr_gui.gui.widgets.input_parameters import common as common_editors
 from ase2sprkkr_gui.gui.widgets.input_parameters.energy import EnergyEditor
-
-
-@pytest.fixture
-def application():
-    return QApplication.instance() or QApplication([])
 
 
 def _secondary_ne_binding(session):
@@ -108,14 +100,25 @@ def test_expert_bound_energy_compound_edit_commits_once_and_undoes_once(applicat
     parameters.ENERGY.EMIN.set(0.5)
     dialog = InputParametersDialog(parameters)
     editor = _expert_energy_editor(dialog)
-
+    flags = Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive
+    assert not dialog.tree_editor.tree.findItems("EMINEV", flags, 0)
     editor.relative.setChecked(True)
-
     assert dialog.session.undo_stack.count() == 1
     assert dialog.parameters().ENERGY.EMIN() is None
     assert dialog.parameters().ENERGY.EMINEV() is not None
     dialog.session.undo_stack.undo()
     assert dialog.parameters().ENERGY.EMIN() == 0.5
+    assert dialog.parameters().ENERGY.EMINEV() is None
+    editor.relative.setChecked(True)
+    editor.units.setCurrentText("eV")
+    editor.number.setValue(-5.)
+    assert editor.commit()
+    assert dialog.parameters().ENERGY.EMINEV() == -5.
+    assert dialog.parameters().ENERGY.EMIN() is None
+    application.processEvents()
+    editor.relative.setChecked(False)
+    from ase2sprkkr_gui.gui.input_parameters.energy import convert_energy
+    assert dialog.parameters().ENERGY.EMIN() == pytest.approx(convert_energy(-5., "eV", "Ry"))
     assert dialog.parameters().ENERGY.EMINEV() is None
     dialog.close()
 
@@ -163,24 +166,6 @@ def test_guided_and_standalone_expert_share_single_site_policy(application):
     expert.close()
 
 
-def test_guided_expert_cancel_keeps_parent_session(application, monkeypatch):
-    dialog = GuidedInputParametersDialog("scf", InputParameters.create("scf"))
-    parent = dialog.session
-    before = _editable_values(parent.result())
-    history_count = parent.undo_stack.count()
-
-    def cancel(session, **_kwargs):
-        assert session is parent
-        return None
-
-    monkeypatch.setattr(guided_input, "edit_input_parameters_session", cancel)
-    dialog._open_expert_settings()
-
-    assert values_equal(_editable_values(parent.result()), before)
-    assert parent.undo_stack.count() == history_count
-    dialog.close()
-
-
 def test_guided_expert_accept_imports_state_as_one_transaction(
     application,
     monkeypatch,
@@ -193,6 +178,15 @@ def test_guided_expert_accept_imports_state_as_one_transaction(
     before = _editable_values(parent.result())
     before_history = parent.undo_stack.count()
     old_niter = parent.result().SCF.NITER()
+
+    def cancel(session, **_kwargs):
+        assert session is parent
+        return None
+
+    monkeypatch.setattr(guided_input, "edit_input_parameters_session", cancel)
+    dialog._open_expert_settings()
+    assert values_equal(_editable_values(parent.result()), before)
+    assert parent.undo_stack.count() == before_history
 
     equivalent = parent.fork()
     equivalent.set_value(("ENERGY", "SPLITSS"), True)

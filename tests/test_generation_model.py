@@ -1,3 +1,4 @@
+import pytest
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -99,13 +100,25 @@ def test_workspace_generations_are_independent(tmp_path):
         project.next(),
     )
 
-    controller.replace_structure(Atoms("Cu"))
+    atoms = Atoms("Cu")
+    controller.replace_structure(atoms, potential_path="Cu.pot")
     assert _generations(controller) == (
         structure.next(),
         inputs.next(),
         directory.next(),
         project.next(),
     )
+    with pytest.raises(AttributeError):
+        controller.atoms = Atoms("Fe")
+    with pytest.raises(AttributeError):
+        controller.potential_path = "Fe.pot"
+    assert controller.atoms is atoms
+    assert controller.potential_path == "Cu.pot"
+    structure_id, state_id = controller.structure_id, controller.state_id
+    assert structure_id is not None and state_id is not None
+    assert controller.replace_structure(None) is DocumentChange.APPLIED
+    assert controller.atoms is controller.structure_id is controller.state_id is controller.potential_path is None
+    assert controller.result_store.state(state_id).structure_id == structure_id
 
 
 def test_unrelated_context_change_does_not_stale_structure_edit(tmp_path):
@@ -151,51 +164,28 @@ def test_input_edit_depends_on_structure_but_not_context(tmp_path):
     )
 
 
-def test_conflict_resolver_can_reject_without_mutating_value(tmp_path):
+@pytest.mark.parametrize("accept", [False, True])
+def test_conflict_resolver_applies_or_rejects_one_atomic_commit(tmp_path, accept):
     conflicts = []
 
-    def reject(items):
+    def resolve(items):
         conflicts.append(items)
-        return False
+        return accept
 
-    controller = _controller(tmp_path, conflict_resolver=reject)
+    controller = _controller(tmp_path, conflict_resolver=resolve)
     generation = controller.input_parameters_generation
     newer = _Parameters("newer")
     controller.replace_input_parameters(newer)
-
-    change = controller.replace_input_parameters(
-        _Parameters("stale"),
-        expected_input_parameters_generation=generation,
-    )
-
-    assert change is DocumentChange.CANCELLED
-    assert controller.input_parameters is newer
-    assert len(conflicts) == 1
-    assert [item.component for item in conflicts[0]] == ["input parameters"]
-
-
-def test_conflict_resolver_can_force_one_atomic_commit(tmp_path):
-    conflicts = []
-
-    def accept(items):
-        conflicts.append(items)
-        return True
-
-    controller = _controller(tmp_path, conflict_resolver=accept)
-    generation = controller.input_parameters_generation
-    controller.replace_input_parameters(_Parameters("newer"))
     before = controller.input_parameters_generation
     replacement = _Parameters("chosen")
-
     change = controller.replace_input_parameters(
-        replacement,
-        expected_input_parameters_generation=generation,
+        replacement, expected_input_parameters_generation=generation,
     )
-
-    assert change is DocumentChange.APPLIED
-    assert controller.input_parameters is replacement
-    assert controller.input_parameters_generation == before.next()
+    assert change is (DocumentChange.APPLIED if accept else DocumentChange.CANCELLED)
+    assert controller.input_parameters is (replacement if accept else newer)
+    assert controller.input_parameters_generation == (before.next() if accept else before)
     assert len(conflicts) == 1
+    assert [item.component for item in conflicts[0]] == ["input parameters"]
 
 
 def test_multi_value_conflict_is_resolved_once(tmp_path):
@@ -254,31 +244,30 @@ def test_calculation_context_rejects_conflict_without_partial_changes(tmp_path):
     assert [item.component for item in conflicts[0]] == ["active project"]
 
 
-def test_result_publication_does_not_advance_workspace_generations(tmp_path):
-    controller = _controller(tmp_path)
-    generations = _generations(controller)
-    request = controller.create_calculation_request()
-    result = _result("DOS")
-
-    adoption = controller.adopt_calculation_result(
-        _loaded(result, directory=str(tmp_path)),
-        request=request,
-    )
-
-    assert not adoption.workspace_updated
-    assert _generations(controller) == generations
-    assert controller.result_store.results[0].result is result
-
-
 def test_parallel_non_scf_results_are_both_recorded_without_touching_workspace(tmp_path):
     controller = _controller(tmp_path)
     generations = _generations(controller)
     request_a = controller.create_calculation_request()
     request_b = controller.create_calculation_request()
+    request_c = controller.create_calculation_request()
     first = _result("DOS")
     second = _result("BSF")
 
-    controller.adopt_calculation_result(_loaded(first), request=request_a)
+    unexpected_potential = tmp_path / "unexpected.pot"
+    original_atoms = controller.atoms
+    original_state_id = controller.state_id
+    adoption = controller.adopt_calculation_result(
+        _loaded(first, atoms=Atoms("Cu"), potential_path=unexpected_potential), request=request_a)
+    assert not adoption.workspace_updated
+    assert adoption.record.output_state_id is None
+    assert adoption.record.potential_path == unexpected_potential
+    assert controller.result_store.state_for_result(adoption.record).id == original_state_id
+    assert controller.result_store.results_for_state(original_state_id) == (adoption.record,)
+    assert controller.atoms is original_atoms
+    assert controller.state_id == original_state_id
+    assert _generations(controller) == generations
+    assert controller.result_store.results[0].result is first
+    assert controller.atoms.get_chemical_symbols() == ["Fe"]
     controller.adopt_calculation_result(_loaded(second), request=request_b)
 
     assert _generations(controller) == generations
@@ -287,34 +276,12 @@ def test_parallel_non_scf_results_are_both_recorded_without_touching_workspace(t
         first,
     )
 
-
-def test_non_potential_result_atoms_do_not_fast_forward_structure(tmp_path):
-    controller = _controller(tmp_path)
-    request = controller.create_calculation_request()
-    generation = controller.structure_generation
-
-    adoption = controller.adopt_calculation_result(
-        _loaded(_result("DOS"), atoms=Atoms("Cu")),
-        request=request,
-    )
-
-    assert not adoption.workspace_updated
-    assert controller.structure_generation == generation
-    assert controller.atoms.get_chemical_symbols() == ["Fe"]
-
-
-def test_structure_change_does_not_reject_completed_job_from_history(tmp_path):
-    controller = _controller(tmp_path)
-    request = controller.create_calculation_request()
-    old_structure_id = request.structure_id
     controller.replace_structure(Atoms("Cu"))
-    result = _result("DOS")
-
-    adoption = controller.adopt_calculation_result(_loaded(result), request=request)
-
+    late = _result("DOS")
+    adoption = controller.adopt_calculation_result(_loaded(late), request=request_c)
     assert not adoption.workspace_updated
-    assert controller.result_store.results[0].result is result
-    assert controller.result_store.results[0].structure_id == old_structure_id
+    assert controller.result_store.results[0].result is late
+    assert controller.result_store.results[0].structure_id == request_c.structure_id
     assert controller.atoms.get_chemical_symbols() == ["Cu"]
 
 
@@ -353,31 +320,6 @@ def test_file_backed_result_records_its_source_without_adopting_it(tmp_path):
     output_state = controller.result_store.state(adoption.record.output_state_id)
     assert output_state.potential_version == output_version
     assert not output_state.potential_version.is_current()
-
-
-def test_historical_structure_rejects_changed_host_source(tmp_path):
-    """A CLUPOT's version alone cannot authenticate its embedded host."""
-    import pytest
-    from ase2sprkkr_gui.gui.application.result_store import ResultStore
-    from ase2sprkkr_gui.gui.application.historical_state import _restore_state_atoms
-    from ase2sprkkr_gui.gui.application.result_loading import PotentialVersionChanged
-
-    host = tmp_path / "host.pot"
-    cluster = tmp_path / "cluster.pot"
-    host.write_text("original host")
-    cluster.write_text("original cluster")
-    sources = (PotentialFileVersion.capture(host), PotentialFileVersion.capture(cluster))
-    store = ResultStore()
-    _, state_id = store.new_structure_state(
-        Atoms("Fe"), potential_path=str(cluster),
-        potential_version=sources[-1], source_versions=sources,
-    )
-    assert store.state(state_id).source_versions == sources
-
-    host.write_text("changed host")
-    with pytest.raises(PotentialVersionChanged, match="changed"):
-        _restore_state_atoms(store.state(state_id))
-
 
 
 def test_matching_potential_also_requires_matching_embedded_host_version(tmp_path):

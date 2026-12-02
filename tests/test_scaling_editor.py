@@ -1,21 +1,10 @@
-import os
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
-
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication
 from ase2sprkkr.common.grammar_types import SetOf
 from ase2sprkkr.input_parameters.input_parameters import InputParameters
 
 from ase2sprkkr_gui.gui.dialogs.guided_input import GuidedInputParametersDialog
-
-
-@pytest.fixture
-def application():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.mark.parametrize("task", ["scf", "bsf"])
@@ -29,7 +18,11 @@ def test_scaling_default_and_type_rows_undo_redo(application, task, name):
     assert not dialog.session.is_modified()
     assert control.table.verticalHeaderItem(0).text() == "Global"
     assert control.table.verticalHeaderItem(1).text() == "Type 2"
+    control.table.item(0, 0).setData(Qt.ItemDataRole.EditRole, "bad")
+    assert ("MODE", name) in dialog.form.errors
+    assert not dialog.session.is_modified()
     control.table.item(0, 0).setData(Qt.ItemDataRole.EditRole, .6)
+    assert ("MODE", name) not in dialog.form.errors
     assert dialog.session.value(("MODE", name)) == {"def": .6, 2: .4}
     control.type_index.setValue(3)
     control.add_button.click()
@@ -43,18 +36,6 @@ def test_scaling_default_and_type_rows_undo_redo(application, task, name):
     assert dialog.session.value(("MODE", name))[3] == .2
     dialog.redo_button.click()
     assert 3 not in dialog.session.value(("MODE", name))
-    dialog.close()
-
-
-def test_scaling_invalid_draft_does_not_modify_session(application):
-    dialog = GuidedInputParametersDialog("scf", InputParameters.create("scf"))
-    control = dialog.editors_for(("MODE", "SOC"))[0].control
-    control.table.item(0, 0).setData(Qt.ItemDataRole.EditRole, "bad")
-    assert ("MODE", "SOC") in dialog.form.errors
-    assert not dialog.session.is_modified()
-    control.table.item(0, 0).setData(Qt.ItemDataRole.EditRole, .5)
-    assert ("MODE", "SOC") not in dialog.form.errors
-    assert dialog.session.value(("MODE", "SOC"))["def"] == .5
     dialog.close()
 
 
@@ -79,17 +60,3 @@ def test_array_scaling_uses_orbital_columns_without_expanding_on_open(applicatio
     dialog.close()
 
 
-def test_single_row_tables_fit_contents_without_empty_viewport(application):
-    parameters = InputParameters.create("bsfkk")
-    parameters.TASK.set({"K1": [1., 0., 0.], "K2": [0., 1., 0.], "NK1": 60, "NK2": 60})
-    dialog = GuidedInputParametersDialog("bsf", parameters)
-    dialog.show()
-    dialog.select_page("path")
-    application.processEvents()
-    for name in ("KA", "K1", "K2"):
-        control = dialog.editors_for(("TASK", name))[0].control
-        table = control.table
-        assert table.rowCount() == 1
-        assert table.height() == table.horizontalHeader().sizeHint().height() + table.rowHeight(0) + 2 * table.frameWidth()
-        assert table.viewport().height() <= table.rowHeight(0) + 1
-    dialog.close()

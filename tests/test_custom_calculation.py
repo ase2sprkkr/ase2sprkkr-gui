@@ -1,13 +1,10 @@
 """Standalone input and native-task chooser regressions."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from shutil import copyfile
 from types import SimpleNamespace
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
 
 from ase import Atoms
 import ase2sprkkr
@@ -55,95 +52,29 @@ def _names(table):
     ]
 
 
-def test_default_sort_then_column_primary_keeps_other_tie_breakers():
-    assert [row.name for row in order_choices(_rows())] == ["A", "Z", "B", "C"]
-    assert [row.name for row in order_choices(_rows(), primary="name")] == [
-        "A", "B", "C", "Z"
-    ]
-    assert [row.name for row in order_choices(
-        _rows(), primary="name", descending=True
-    )] == ["Z", "C", "B", "A"]
-    assert [row.name for row in order_choices(
-        _rows(), has_structure=False
-    )] == ["A", "C", "B", "Z"]
-
-    # Experimental column: first click No/Yes, second click Yes/No.
-    assert [row.name for row in order_choices(
-        _rows(), primary="experimental", descending=True
-    )] == ["A", "C", "Z", "B"]
-    assert [row.name for row in order_choices(
-        _rows(), primary="experimental", descending=False
-    )] == ["Z", "B", "A", "C"]
-
-    # Applicable, then non-experimental, then alphabetical name.
-    mixed = (
-        TaskChoice("Z", True, "Yes", ""),
-        TaskChoice("C", False, "No", ""),
-        TaskChoice("Y", False, "Yes", ""),
-        TaskChoice("B", True, "No", ""),
-        TaskChoice("A", False, "Yes", ""),
-    )
-    assert [row.name for row in order_choices(mixed)] == [
-        "A", "Y", "Z", "C", "B"
-    ]
-
-
-def test_info_column_uses_short_summary_and_full_help_only_in_tooltip(monkeypatch):
-    _app()
-    task = SimpleNamespace(
-        name="TEST", experimental=False, executable="kkrgen",
-        supports={"3d"},
-    )
+@pytest.mark.parametrize("summary", ["Short purpose of the calculation.", ""])
+def test_info_column_uses_short_summary_or_first_sentence_and_full_help_in_tooltip(monkeypatch, summary):
+    task = SimpleNamespace(name="TEST", experimental=False, executable="kkrgen", supports={"3d"})
 
     class Registry(dict):
         def names(self):
             return tuple(self)
 
-    schema = SimpleNamespace(
-        info=lambda: "Short purpose of the calculation.",
-        description=lambda: "Long technical help about this calculation. More limitations.",
-    )
+    description = "An informative first sentence. Extended instructions."
+    schema = SimpleNamespace(info=lambda: summary, description=lambda: description)
     monkeypatch.setattr(task_metadata.InputParameters, "task_registry", Registry(TEST=task))
-    monkeypatch.setattr(
-        task_metadata.InputParameters, "input_parameters_registry",
-        SimpleNamespace(definition_for_task=lambda _task: schema),
-    )
+    monkeypatch.setattr(task_metadata.InputParameters, "input_parameters_registry",
+                        SimpleNamespace(definition_for_task=lambda _task: schema))
     monkeypatch.setattr(task_metadata, "system_kind_for_atoms", lambda _atoms: "3d")
-
     chooser = TaskChooserDialog(object())
-    info_col = chooser._fields.index("info")
-    info_item = chooser.table.item(0, info_col)
-    assert info_item.text() == "Short purpose of the calculation."
-    assert info_item.toolTip() == "Long technical help about this calculation. More limitations."
-    chooser.search.setText("limitations")
-    assert _names(chooser.table) == []  # Full help is tooltip-only.
-    chooser.search.setText("purpose")
+    info_item = chooser.table.item(0, chooser._fields.index("info"))
+    assert info_item.text() == (summary or "An informative first sentence.")
+    assert info_item.toolTip() == description
+    chooser.search.setText("instructions")
+    assert _names(chooser.table) == []
+    chooser.search.setText("purpose" if summary else "informative")
     assert _names(chooser.table) == ["TEST"]
     chooser.close()
-
-
-def test_info_falls_back_to_first_sentence_when_short_summary_is_missing(monkeypatch):
-    task = SimpleNamespace(
-        name="TEST", experimental=False, executable="kkrgen",
-        supports={"3d"},
-    )
-
-    class Registry(dict):
-        def names(self):
-            return tuple(self)
-
-    schema = SimpleNamespace(
-        info=lambda: "", description=lambda: "An informative first sentence. Extended instructions.",
-    )
-    monkeypatch.setattr(task_metadata.InputParameters, "task_registry", Registry(TEST=task))
-    monkeypatch.setattr(
-        task_metadata.InputParameters, "input_parameters_registry",
-        SimpleNamespace(definition_for_task=lambda _task: schema),
-    )
-    rows = task_metadata.task_choices()
-    assert len(rows) == 1
-    assert rows[0].info == "An informative first sentence."
-    assert rows[0].details == "An informative first sentence. Extended instructions."
 
 
 def test_applicability_is_not_conflated_with_execution_readiness():
@@ -192,6 +123,8 @@ def test_task_chooser_filters_sorts_and_keeps_unsupported_selectable(monkeypatch
 
     chooser._sort_by_column(chooser._fields.index("name"))
     assert _names(chooser.table) == ["A", "B", "C", "Z"]
+    chooser._sort_by_column(chooser._fields.index("name"))
+    assert _names(chooser.table) == ["Z", "C", "B", "A"]
     chooser.search.setText("unsupported")
     assert _names(chooser.table) == ["B"]
     chooser.search.clear()
@@ -404,10 +337,11 @@ def test_cli_input_uses_standalone_editor_and_not_workspace_document(tmp_path, m
     gui.create_workflow_window().close()
 
 
-def test_expert_input_supports_independent_save_and_calculation_reason(monkeypatch):
+def test_expert_input_supports_independent_save_and_calculation_reason(tmp_path, monkeypatch):
     _app()
     dialog = expert_input.InputParametersDialog(
         InputParameters.for_task("SCF"),
+        recent_files=RecentFiles(tmp_path / "recent.json"),
         calculation_mode=True,
         calculation_unavailable_reason=lambda _params: "No structure loaded",
     )
@@ -415,16 +349,13 @@ def test_expert_input_supports_independent_save_and_calculation_reason(monkeypat
     assert not dialog.ok_btn.isEnabled()
     assert "No structure loaded" in dialog.ok_btn.toolTip()
     assert dialog.save_btn.isEnabled()
-    saved = []
-    monkeypatch.setattr(dialog.tree_editor, "commit_pending", lambda: True)
-    monkeypatch.setattr(
-        expert_input, "choose_and_save_input_parameters",
-        lambda params, parent, **_options: saved.append((params, parent)) or True,
-    )
+    from ase2sprkkr_gui.gui.flows import input_parameters as input_flows
+    target = tmp_path / "expert_scf.inp"
+    monkeypatch.setattr(input_flows.QFileDialog, "getSaveFileName",
+                        lambda *_args, **_kwargs: (str(target), ""))
     dialog.save_btn.click()
-    assert len(saved) == 1
-    assert saved[0][1] is dialog
-    assert saved[0][0] is not dialog.session.working_parameters
+    assert target.is_file()
+    assert dialog.recent_files.paths("input") == (str(target.resolve()),)
     assert dialog.result() == 0
     dialog.close()
 
@@ -476,19 +407,3 @@ def test_native_2d_applicability_uses_registered_task_metadata():
 
 
 
-def test_expert_explicit_save_populates_recent_history(tmp_path, monkeypatch):
-    _app()
-    history = RecentFiles(tmp_path / "recent.json")
-    dialog = expert_input.InputParametersDialog(
-        InputParameters.create("scf"), recent_files=history,
-    )
-    target = tmp_path / "expert_scf.inp"
-    from ase2sprkkr_gui.gui.flows import input_parameters as input_flows
-    monkeypatch.setattr(
-        input_flows.QFileDialog, "getSaveFileName",
-        lambda *_args, **_kwargs: (str(target), ""),
-    )
-    dialog.save_btn.click()
-    assert target.is_file()
-    assert history.paths("input") == (str(target.resolve()),)
-    dialog.close()

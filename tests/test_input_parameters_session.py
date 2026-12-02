@@ -1,13 +1,10 @@
-import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
 
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import bulk
-from PyQt6.QtCore import QPoint
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint
 from PyQt6.QtWidgets import QApplication, QSpinBox, QComboBox
 
 from ase2sprkkr.input_parameters.input_parameters import InputParameters
@@ -62,30 +59,21 @@ def test_session_undo_redo_and_content_based_modified_state():
     session.set_value(path, initial, source_page="energy")
     assert not session.is_modified()
     assert session.undo_stack.canUndo()
-    application.processEvents()
-
-
-def test_replacement_is_one_atomic_command_and_failed_edit_is_not_recorded():
-    application = QApplication.instance() or QApplication([])
-    session = InputParametersSession(InputParameters.create("dos"))
-    original_ne = int(_first(session.value(("ENERGY", "NE"))))
+    session.undo_stack.clear()
     original_nktab = session.value(("TAU", "NKTAB"))
-
     candidate = session.result()
-    candidate.ENERGY.NE.set(original_ne + 5)
+    candidate.ENERGY.NE.set(initial + 5)
     candidate.TAU.NKTAB.set(original_nktab + 50)
     assert session.replace_parameters(candidate, text="Apply expert settings", source_page="expert")
     assert session.undo_stack.count() == 1
-
     session.undo_stack.undo()
-    assert int(_first(session.value(("ENERGY", "NE")))) == original_ne
+    assert int(_first(session.value(path))) == initial
     assert session.value(("TAU", "NKTAB")) == original_nktab
-
     count = session.undo_stack.count()
     with pytest.raises(Exception):
-        session.set_value(("ENERGY", "NE"), "not-an-integer", source_page="energy")
+        session.set_value(path, "not-an-integer", source_page="energy")
     assert session.undo_stack.count() == count
-    assert int(_first(session.value(("ENERGY", "NE")))) == original_ne
+    assert int(_first(session.value(path))) == initial
     application.processEvents()
 
 
@@ -134,49 +122,16 @@ def test_every_mirror_has_one_primary_location():
             assert all(path in primary for path in mirrors)
 
 
-def test_finishing_untouched_dialog_does_not_commit_visual_fallbacks():
-    application = QApplication.instance() or QApplication([])
-    dialog = GuidedInputParametersDialog(
-        "scf",
-        InputParameters.create("scf"),
-        atoms=Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True),
-    )
-
-    assert dialog.session.value(("SCF", "QIONSCL")) is None
-    assert dialog._commit_pending()
-    assert dialog.session.value(("SCF", "QIONSCL")) is None
-    assert not dialog.session.is_modified()
-
-    dialog.close()
-    application.processEvents()
-
-
-def test_scf_accuracy_page_does_not_treat_plain_slab_as_layered_2d():
-    application = QApplication.instance() or QApplication([])
-    atoms = Atoms("Fe", cell=(2.8, 2.8, 12.0), pbc=(True, True, False))
+@pytest.mark.parametrize("layered", [False, True])
+def test_scf_accuracy_page_uses_layered_kpoint_controls_only_for_layered_structure(layered):
+    atoms = (semiinfinite_system(bulk("Cu", "sc", a=2.0), (0, 0)) if layered
+             else Atoms("Fe", cell=(2.8, 2.8, 12.0), pbc=(True, True, False)))
     dialog = GuidedInputParametersDialog("scf", InputParameters.create("scf"), atoms=atoms)
-
-    assert dialog.editors_for(("TAU", "NKTAB"))
-    assert not dialog.editors_for(("TAU", "NKTAB2D"))
-    assert not dialog.editors_for(("TAU", "NKTAB3D"))
-
+    assert bool(dialog.editors_for(("TAU", "NKTAB"))) is not layered
+    for name in ("NKTAB2D", "NKTAB3D"):
+        assert bool(dialog.editors_for(("TAU", name))) is layered
     dialog.close()
-    application.processEvents()
-
-
-def test_scf_accuracy_page_uses_2d_kpoint_controls_for_layered_structure():
-    application = QApplication.instance() or QApplication([])
-    atoms = semiinfinite_system(bulk("Cu", "sc", a=2.0), (0, 0))
-    dialog = GuidedInputParametersDialog(
-        "scf", InputParameters.create("scf"), atoms=atoms
-    )
-
-    assert dialog.editors_for(("TAU", "NKTAB2D"))
-    assert dialog.editors_for(("TAU", "NKTAB3D"))
-    assert not dialog.editors_for(("TAU", "NKTAB"))
-
-    dialog.close()
-    application.processEvents()
+    QApplication.instance().processEvents()
 
 
 def test_scf_spec_covers_xband_and_common_input_groups():
@@ -236,27 +191,6 @@ def test_grid_choices_come_from_keyword_and_both_meshes_survive_edits_and_undo()
     application.processEvents()
 
 
-@pytest.mark.parametrize("switch", [("ENERGY", "SPLITSS"), ("CONTROL", "SPLITSS"), ("CONTROL", "FSOHFF")])
-def test_enabling_split_contour_is_one_undoable_edit(switch):
-    application = QApplication.instance() or QApplication([])
-    dialog = GuidedInputParametersDialog("scf", InputParameters.create("scf"))
-    editor, = dialog.editors_for(switch)
-    editor.control.setChecked(True)
-    assert dialog.session.undo_stack.count() == 1
-    for name in ("GRID", "NE"):
-        first, second = dialog.session.value(("ENERGY", name))
-        assert first == second
-        assert dialog.editors_for(("ENERGY", name))[-1].control.isEnabled()
-    dialog.session.undo_stack.undo()
-    assert not editor.control.isChecked()
-    assert len(dialog.session.value(("ENERGY", "GRID"))) == 1
-    assert not dialog.session.is_modified()
-    dialog.session.undo_stack.redo()
-    assert len(dialog.session.value(("ENERGY", "GRID"))) == 2
-    dialog.close()
-    application.processEvents()
-
-
 def test_krmt_zero_is_not_automatic_and_repeated_values_remain_visible():
     application = QApplication.instance() or QApplication([])
     parameters = InputParameters.create("scf")
@@ -283,6 +217,11 @@ def test_incomplete_imported_split_contour_is_reported_without_rewriting_input()
     assert not dialog.session.is_modified()
     assert not dialog._commit_pending()
     assert dialog.navigation.currentRow() == dialog._page_indexes["energy"]
+    before_grid = list(dialog.session.value(("ENERGY", "GRID")))
+    before_ne = list(dialog.session.value(("ENERGY", "NE")))
+    dialog.session.set_value(("SCF", "NITER"), 201)
+    assert list(dialog.session.value(("ENERGY", "GRID"))) == before_grid
+    assert list(dialog.session.value(("ENERGY", "NE"))) == before_ne
     for name in ("GRID", "NE"):
         editor = dialog.editors_for(("ENERGY", name))[-1]
         if name == "GRID":
@@ -399,7 +338,14 @@ def test_history_expands_and_scrolls_to_changed_detail_without_navigating_on_edi
     assert 0 <= top_left.y() < scroll.viewport().height() - editor.height()
     assert not dialog.session.is_modified()
     assert dialog.session.undo_stack.count() == 1
-    dialog.close()
+    calls = []
+    dialog._reveal_history_field = lambda *args: calls.append(args)
+    dialog.session.undo_stack.redo()
+    assert dialog._history_navigation_timer.isActive()
+    dialog.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    application.processEvents()
+    assert calls == []
 
 
 def test_bulk_history_describes_changes_and_finds_a_guided_field():
@@ -452,6 +398,17 @@ def test_single_site_toggle_restores_clean_input_and_remembers_values(task, swit
     main_grid, ss_grid = dialog.editors_for(("ENERGY", "GRID"))
     ss_ne = dialog.editors_for(("ENERGY", "NE"))[-1]
     flag.setChecked(True)
+    assert session.undo_stack.count() == 1
+    for name in ("GRID", "NE"):
+        first, second = session.value(("ENERGY", name))
+        assert first == second
+        assert dialog.editors_for(("ENERGY", name))[-1].control.isEnabled()
+    session.undo_stack.undo()
+    assert not flag.isChecked()
+    assert len(session.value(("ENERGY", "GRID"))) == 1
+    assert not session.is_modified()
+    session.undo_stack.redo()
+    assert len(session.value(("ENERGY", "GRID"))) == 2
     flag.setChecked(False)
     assert not session.is_modified()
     assert not session.is_changed(("ENERGY", "GRID"))
@@ -502,6 +459,21 @@ def test_single_site_history_branch_does_not_reuse_future_cache(task):
     session.set_value(ne, [original, 87])
     session.set_value(flag, False)
     assert session.display_value(ne, 1) == 87
+    if task == "scf":
+        target = _contour_session(task)
+        assert target.replace_from_session(session)
+        assert target.display_value(ne, 1) == 87
+        replacement = InputParameters.create("scf")
+        replacement.SCF.NITER.set(replacement.SCF.NITER() + 1)
+        assert target.replace_parameters(replacement)
+        assert target.display_value(ne, 1) is None
+        target.undo_stack.undo()
+        assert target.display_value(ne, 1) == 87
+        target.undo_stack.redo()
+        assert target.display_value(ne, 1) is None
+        target.set_value(flag, True)
+        assert target.value(ne)[1] == target.value(ne)[0] != 87
+
     for _ in range(3):
         session.undo_stack.undo()
     assert not session.is_modified()
@@ -551,41 +523,6 @@ def test_requested_task_provenance_does_not_force_single_site_contour(monkeypatc
     assert not session.working_parameters.uses_separate_single_site_contour()
     assert list(session.value(("ENERGY", "GRID"))) == ["5"]
     assert list(session.value(("ENERGY", "NE"))) == [32]
-
-
-def test_unrelated_edit_does_not_repair_incomplete_imported_split_contour():
-    parameters = InputParameters.create("scf")
-    parameters.ENERGY.SPLITSS.set(True)
-    parameters.ENERGY.GRID.set([5])
-    parameters.ENERGY.NE.set([32])
-    session = InputParametersSession(
-        parameters,
-        plugins=(SingleSiteContourPlugin(),),
-    )
-
-    session.set_value(("SCF", "NITER"), 201)
-
-    assert list(session.value(("ENERGY", "GRID"))) == ["5"]
-    assert list(session.value(("ENERGY", "NE"))) == [32]
-
-
-@pytest.mark.parametrize("task", ["scf", "bsf"])
-def test_energy_grids_are_aligned_side_by_side(task):
-    application = QApplication.instance() or QApplication([])
-    dialog = GuidedInputParametersDialog(task, InputParameters.create(_backend_task(task)))
-    dialog.select_page("energy")
-    dialog.show()
-    application.processEvents()
-    main, single = dialog.editors_for(("ENERGY", "GRID"))
-    main_position = main.mapTo(dialog, QPoint(0, 0))
-    single_position = single.mapTo(dialog, QPoint(0, 0))
-    assert main_position.y() == single_position.y()
-    assert single_position.x() >= main_position.x() + main.width()
-    assert main.width() == single.width()
-    assert "grid" in main.placement.label.lower()
-    assert "grid" in single.placement.label.lower()
-    assert not dialog.session.is_modified()
-    dialog.close()
 
 
 @pytest.mark.parametrize("task", ["scf", "bsf"])

@@ -1,7 +1,4 @@
-import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
 
 import numpy as np
 import pytest
@@ -22,11 +19,6 @@ pytestmark = pytest.mark.filterwarnings(
     r"ignore:ENERGY\.NE selects BSF-(EK|KK), (but|although) BSF-(EK|KK) was requested:"
     r"ase2sprkkr.common.warnings.DataValidityWarning"
 )
-
-
-@pytest.fixture
-def application():
-    return QApplication.instance() or QApplication([])
 
 
 def ek_parameters():
@@ -88,18 +80,6 @@ def switch(dialog, mode):
     return editor
 
 
-@pytest.mark.parametrize("factory, expected_mode", [(ek_parameters, "EK"), (kk_parameters, "KK")])
-def test_import_preserves_bsf_geometry_and_mode(application, factory, expected_mode):
-    parameters = factory()
-    dialog = GuidedInputParametersDialog("bsf", parameters)
-    assert bsf_mode(dialog.session.working_parameters) == expected_mode
-    np.testing.assert_array_equal(dialog.session.value(("TASK", "KA")), parameters.TASK.KA())
-    assert dialog.session.value(("TASK", "KPATH")) is None
-    assert not dialog.session.is_modified()
-    assert dialog._commit_pending()
-    dialog.close()
-
-
 def test_alias_energy_default_is_preserved_when_canonicalising(application):
     parameters = InputParameters.create("bsfek")
     parameters.TASK.KPATH.set(6)
@@ -113,9 +93,19 @@ def test_alias_energy_default_is_preserved_when_canonicalising(application):
 def test_mode_switch_is_atomic_and_undo_restores_custom_segments(application):
     parameters = ek_parameters()
     dialog = GuidedInputParametersDialog("bsf", parameters)
+    dialog.show()
+    application.processEvents()
+    quick, detail = [e for e in dialog.editors_for(("ENERGY", "NE")) if e.placement.editor == "bsf_mesh"]
+    assert not dialog.editors_for(("TASK", "KPATH"))[0].isHidden()
+    assert dialog.editors_for(("TASK", "NK1"))[0].isHidden()
     with pytest.warns(DataValidityWarning, match=r"ENERGY\.NE selects BSF-KK, (?:but|although) BSF-EK was requested"):
         switch(dialog, "KK")
     assert dialog.session.undo_stack.count() == 1
+    assert detail.control.mode_combo.currentData() == "KK"
+    assert not quick.control.energy_count.isEnabled()
+    assert dialog.editors_for(("TASK", "KPATH"))[0].isHidden()
+    assert not dialog.editors_for(("TASK", "NK1"))[0].isHidden()
+    assert dialog.editors_for(("ENERGY", "EMAX"))[0].isHidden()
     current = dialog.session.working_parameters
     assert bsf_mode(current) == "KK"
     assert current.ENERGY.NE()[0] == 1
@@ -125,8 +115,12 @@ def test_mode_switch_is_atomic_and_undo_restores_custom_segments(application):
     for name in ("KPATH", "NK", "KE"):
         assert not current.TASK[name].is_set()
     current.validate(why="set")
-    dialog.session.undo_stack.undo()
+    dialog.select_page("output")
+    dialog.undo_button.click()
     application.processEvents()
+    assert quick.control.mode_combo.currentData() == detail.control.mode_combo.currentData() == "EK"
+    assert quick.control.mode_combo.hasFocus()
+    assert not dialog.editors_for(("ENERGY", "EMAX"))[0].isHidden()
     assert not dialog.session.is_modified()
     np.testing.assert_array_equal(dialog.session.value(("TASK", "KA")), parameters.TASK.KA())
     np.testing.assert_array_equal(dialog.session.value(("TASK", "KE")), parameters.TASK.KE())
@@ -164,32 +158,15 @@ def test_custom_path_and_plane_origin_editors(application):
     dialog.close()
 
 
-def test_mode_controls_visibility_and_mirrors_follow_undo(application):
-    dialog = GuidedInputParametersDialog("bsf", ek_parameters())
-    dialog.show()
-    application.processEvents()
-    quick, detail = [e for e in dialog.editors_for(("ENERGY", "NE"))
-                     if e.placement.editor == "bsf_mesh"]
-    assert not dialog.editors_for(("TASK", "KPATH"))[0].isHidden()
-    assert dialog.editors_for(("TASK", "NK1"))[0].isHidden()
-    switch(dialog, "KK")
-    assert detail.control.mode_combo.currentData() == "KK"
-    assert not quick.control.energy_count.isEnabled()
-    assert dialog.editors_for(("TASK", "KPATH"))[0].isHidden()
-    assert not dialog.editors_for(("TASK", "NK1"))[0].isHidden()
-    assert dialog.editors_for(("ENERGY", "EMAX"))[0].isHidden()
-    dialog.select_page("output")
-    dialog.undo_button.click()
-    application.processEvents()
-    assert quick.control.mode_combo.currentData() == detail.control.mode_combo.currentData() == "EK"
-    assert quick.control.mode_combo.hasFocus()
-    assert not dialog.editors_for(("ENERGY", "EMAX"))[0].isHidden()
-    dialog.close()
-
-
-@pytest.mark.parametrize("factory", [ek_parameters, kk_parameters])
-def test_bsf_serializes_and_reloads_without_wrong_mode_keywords(application, factory, tmp_path):
-    dialog = GuidedInputParametersDialog("bsf", factory())
+@pytest.mark.parametrize("factory, expected_mode", [(ek_parameters, "EK"), (kk_parameters, "KK")])
+def test_bsf_serializes_and_reloads_without_wrong_mode_keywords(application, factory, expected_mode, tmp_path):
+    parameters = factory()
+    dialog = GuidedInputParametersDialog("bsf", parameters)
+    assert bsf_mode(dialog.session.working_parameters) == expected_mode
+    np.testing.assert_array_equal(dialog.session.value(("TASK", "KA")), parameters.TASK.KA())
+    assert dialog.session.value(("TASK", "KPATH")) is None
+    assert not dialog.session.is_modified()
+    assert dialog._commit_pending()
     for mode in ("EK", "KK"):
         switch(dialog, mode)
         result = dialog.session.result()

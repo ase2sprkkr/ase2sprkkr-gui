@@ -75,22 +75,6 @@ def test_add_result_rejects_partial_provenance(structure_id, input_state_id):
     assert len(store) == 0
 
 
-def test_add_result_does_not_expose_external_import_mode():
-    store = ResultStore()
-
-    with pytest.raises(TypeError, match="imported"):
-        store.add_result(
-            _result("dos"),
-            structure_id=None,
-            input_state_id=None,
-            input_parameters=None,
-            directory=None,
-            imported=True,
-        )
-
-    assert len(store) == 0
-
-
 def test_add_result_rejects_cross_structure_input_state_atomically():
     store = ResultStore()
     first_structure, _first_state = store.new_structure_state(
@@ -123,71 +107,42 @@ def test_add_result_rejects_cross_structure_input_state_atomically():
     assert record.id == 1
 
 
-def test_add_result_snapshot_failure_does_not_commit_state_or_result(failing_parameters):
+@pytest.mark.parametrize("external", [False, True])
+def test_snapshot_failure_does_not_commit_result_or_consume_identifiers(failing_parameters, external):
     store = ResultStore()
-    structure_id, state_id = store.new_structure_state(
-        Atoms("Fe"), potential_path=None
-    )
-    result = _result("scf", produces_potential=True)
+    if external:
+        def add(parameters):
+            return store.add_external_result(
+                _result("dos"), atoms=Atoms("Fe"), input_parameters=parameters,
+                directory=None, output_path=None, potential_path=None,
+            )
+    else:
+        structure_id, state_id = store.new_structure_state(Atoms("Fe"), potential_path=None)
+
+        def add(parameters):
+            return store.add_result(
+                _result("scf", produces_potential=True), structure_id=structure_id,
+                input_state_id=state_id, input_parameters=parameters, directory=None,
+                output_atoms=Atoms("Fe"),
+            )
 
     with pytest.raises(ValueError, match="parameter snapshot failed"):
-        store.add_result(
-            result,
-            structure_id=structure_id,
-            input_state_id=state_id,
-            input_parameters=failing_parameters,
-            directory=None,
-            output_atoms=Atoms("Fe"),
-        )
-
+        add(failing_parameters)
     assert len(store) == 0
-    assert store.results_for_state(state_id) == ()
-
-    record = store.add_result(
-        result,
-        structure_id=structure_id,
-        input_state_id=state_id,
-        input_parameters=None,
-        directory=None,
-        output_atoms=Atoms("Fe"),
-    )
-
+    if external:
+        assert store.structures == ()
+    else:
+        assert store.results_for_state(state_id) == ()
+    record = add(None)
     assert record.id == 1
-    assert record.output_state_id == state_id + 1
-    output_state = store.state(record.output_state_id)
-    assert output_state.produced_by_result_id == record.id
     assert store.result(record.id) is record
-
-
-def test_add_external_result_snapshot_failure_does_not_commit_structure(failing_parameters):
-    store = ResultStore()
-
-    with pytest.raises(ValueError, match="parameter snapshot failed"):
-        store.add_external_result(
-            _result("dos"),
-            atoms=Atoms("Fe"),
-            input_parameters=failing_parameters,
-            directory=None,
-            output_path=None,
-            potential_path=None,
-        )
-
-    assert store.structures == ()
-    assert len(store) == 0
-
-    record = store.add_external_result(
-        _result("dos"),
-        atoms=Atoms("Fe"),
-        input_parameters=None,
-        directory=None,
-        output_path=None,
-        potential_path=None,
-    )
-    assert record.id == 1
-    assert record.structure_id == 1
-    assert record.input_state_id == 1
-    assert record.imported
-    assert store.imported_results(None) == (record,)
+    if external:
+        assert (record.structure_id, record.input_state_id) == (1, 1)
+        assert record.imported
+        assert store.imported_results(None) == (record,)
+    else:
+        assert record.output_state_id == state_id + 1
+        assert store.state(record.output_state_id).produced_by_result_id == record.id
 
 
 def test_new_structure_state_snapshot_failure_does_not_mutate_store(monkeypatch):
@@ -211,10 +166,11 @@ def test_new_structure_state_snapshot_failure_does_not_mutate_store(monkeypatch)
     assert store.state(state_id).branch_id == 1
 
 
-def test_replace_structure_store_failure_keeps_workspace_unchanged(monkeypatch):
+@pytest.mark.parametrize("edit", [False, True])
+def test_structure_store_failure_keeps_workspace_unchanged(monkeypatch, edit):
     controller = WorkspaceController()
     original = Atoms("Fe")
-    controller.replace_structure(original, directory="old", restarted=True)
+    controller.replace_structure(original, directory="old", restarted=not edit)
     original_structure_id = controller.structure_id
     original_state_id = controller.state_id
     original_structure_generation = controller.structure_generation
@@ -230,49 +186,18 @@ def test_replace_structure_store_failure_keeps_workspace_unchanged(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="state preparation failed"):
-        controller.replace_structure(
-            Atoms("Cu"),
-            directory="new",
-            restarted=False,
-        )
+        if edit:
+            controller.apply_structure_edit(lambda atoms: atoms, expected_structure_generation=original_structure_generation)
+        else:
+            controller.replace_structure(Atoms("Cu"), directory="new", restarted=False)
 
     assert controller.atoms is original
     assert controller.directory == "old"
     assert controller.structure_id == original_structure_id
     assert controller.state_id == original_state_id
-    assert controller.restarted is True
+    assert controller.restarted is (not edit)
     assert controller.structure_generation == original_structure_generation
     assert controller.directory_generation == original_directory_generation
-
-
-def test_apply_structure_edit_store_failure_keeps_workspace_unchanged(monkeypatch):
-    controller = WorkspaceController()
-    original = Atoms("Fe")
-    controller.replace_structure(original)
-    original_structure_id = controller.structure_id
-    original_state_id = controller.state_id
-    original_generation = controller.structure_generation
-
-    def fail_new_structure_state(*_args, **_kwargs):
-        raise ValueError("state preparation failed")
-
-    monkeypatch.setattr(
-        controller.result_store,
-        "new_structure_state",
-        fail_new_structure_state,
-    )
-
-    with pytest.raises(ValueError, match="state preparation failed"):
-        controller.apply_structure_edit(
-            lambda atoms: atoms,
-            expected_structure_generation=original_generation,
-        )
-
-    assert controller.atoms is original
-    assert controller.structure_id == original_structure_id
-    assert controller.state_id == original_state_id
-    assert controller.restarted is False
-    assert controller.structure_generation == original_generation
 
 
 def test_result_record_snapshots_task_name_and_input_parameters():
@@ -323,3 +248,22 @@ def test_result_record_deep_copies_generic_mapping_parameters():
     parameters["mesh"][0] = 999
 
     assert record.input_parameters == {"mesh": [10, 20, 30]}
+
+
+def test_result_without_task_identity_is_rejected():
+    class MissingTaskIdentity:
+        produces_potential = False
+        output_values = {}
+
+    store = ResultStore()
+
+    with pytest.raises(AttributeError):
+        store.add_result(
+            MissingTaskIdentity(),
+            structure_id=None,
+            input_state_id=None,
+            input_parameters=None,
+            directory=None,
+        )
+
+    assert len(store) == 0

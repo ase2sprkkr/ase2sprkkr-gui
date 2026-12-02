@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QCoreApplication, QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
@@ -134,7 +133,6 @@ def _view() -> PersistentJobsWidget:
 
 
 def test_two_views_share_one_attached_monitor_window(monkeypatch):
-    _application = QApplication.instance() or QApplication([])
     job = _job("run-17")
     source = _Source((job,))
     controller = PersistentJobsController(source)
@@ -142,6 +140,8 @@ def test_two_views_share_one_attached_monitor_window(monkeypatch):
     second = _view()
     controller.bind_view(first)
     controller.bind_view(second)
+    untracked = _LaunchWindow(SimpleNamespace(record=None))
+    controller.track_launch_window(untracked)
 
     created = []
 
@@ -178,10 +178,24 @@ def test_two_views_share_one_attached_monitor_window(monkeypatch):
     assert monitor_window.show_calls == 2
     assert monitor_window.raise_calls == 1
     assert monitor_window.activate_calls == 1
+    assert untracked in controller._pending_monitor_windows
+    with pytest.raises(ValueError, match="another monitor window"):
+        controller.register_launch_job(job.id, untracked)
+    assert controller._monitor_windows == {job.id: monitor_window}
+    assert untracked in controller._pending_monitor_windows
+    assert monitor_window.close_calls == untracked.close_calls == 0
+    source.publish(_job("second", updated_at="2026-10-14T09:00:00+00:00"))
+    assert {item.id for item in first.all_jobs} == {job.id, "second"}
+    assert {item.id for item in second.all_jobs} == {job.id, "second"}
+    second.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    second.close()
+    second.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert len(controller._views) == 1
+    assert {view_ref() for view_ref in controller._views} == {first}
 
 
 def test_finalization_retry_uses_attached_monitor_without_marking_job_active(monkeypatch):
-    _application = QApplication.instance() or QApplication([])
     job = _job("run-17", state="failed")
     source = _Source((job,))
     controller = PersistentJobsController(source)
@@ -218,7 +232,12 @@ def test_finalization_retry_uses_attached_monitor_without_marking_job_active(mon
     # The parent-less test widget is itself hidden, so inspect hidden state rather
     # than QWidget.isVisible(), which includes ancestor visibility.
     assert not view.retry_download_button.isHidden()
-
+    assert view.open_result_window_button.isHidden()
+    assert view.load_result_button.isHidden()
+    assert view.monitor_button.isHidden()
+    with monkeypatch.context() as patch:
+        patch.setattr(controller_module, "run_modal_task", lambda *a, **kw: pytest.fail("Incomplete result"))
+        controller._load_result_requested(view, job.id)
     view.retryDownloadRequested.emit(job.id)
 
     assert len(created) == 1
@@ -227,120 +246,10 @@ def test_finalization_retry_uses_attached_monitor_without_marking_job_active(mon
     assert created[0].show_calls == 1
 
 
-def test_pending_launch_runner_is_reused_before_lifecycle_signal(monkeypatch):
-    job = _job("run-17")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
-    launch_window = _LaunchWindow(SimpleNamespace(record=SimpleNamespace(id=job.id, store=None)))
-    controller.track_launch_window(launch_window)
-
-    def fail_create(*_args, **_kwargs):
-        raise AssertionError("pending launch must be promoted instead of attaching")
-
-    monkeypatch.setattr(
-        controller_module,
-        "create_attached_run_monitor_window",
-        fail_create,
-    )
-
-    controller.open_monitor_window(job.id)
-
-    assert launch_window not in controller._pending_monitor_windows
-    assert controller._monitor_windows == {job.id: launch_window}
-    assert source.job_changed_calls == [job.id]
-    assert launch_window.show_calls == 1
-    assert launch_window.raise_calls == 1
-    assert launch_window.activate_calls == 1
-
-
 def test_launch_monitor_is_owned_before_id_and_publishes_lifecycle_updates(monkeypatch):
     job = _job("run-17")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
-    launch_window = _LaunchWindow()
-    updates = []
-    controller.launchUpdated.connect(
-        lambda job_id, window: updates.append((job_id, window))
-    )
-    controller.track_launch_window(launch_window)
-
-    assert launch_window in controller._pending_monitor_windows
-    assert launch_window in controller._launch_monitor_windows
-    assert controller._monitor_windows == {}
-
-    launch_window.persistentJobChanged.emit(job.id)
-
-    assert launch_window not in controller._pending_monitor_windows
-    assert controller._monitor_windows == {job.id: launch_window}
-    assert source.job_changed_calls == [job.id]
-    assert updates == [(job.id, launch_window)]
-
-    launch_window.persistentJobChanged.emit(job.id)
-    assert source.job_changed_calls == [job.id, job.id]
-    assert updates == [(job.id, launch_window), (job.id, launch_window)]
-
-    def fail_create(*_args, **_kwargs):
-        raise AssertionError("an attached monitor must not be created")
-
-    monkeypatch.setattr(
-        controller_module,
-        "create_attached_run_monitor_window",
-        fail_create,
-    )
-    controller.open_monitor_window(job.id)
-    assert launch_window.show_calls == 1
-    assert launch_window.raise_calls == 1
-    assert launch_window.activate_calls == 1
-
-
-def test_two_launch_monitors_cannot_claim_same_persistent_job():
-    job = _job("run-17")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
-    first = _LaunchWindow()
-    second = _LaunchWindow()
-    controller.track_launch_window(first)
-    controller.track_launch_window(second)
-
-    first.persistentJobChanged.emit(job.id)
-
-    with pytest.raises(ValueError, match="another monitor window"):
-        controller.register_launch_job(job.id, second)
-
-    assert controller._monitor_windows == {job.id: first}
-    assert second in controller._pending_monitor_windows
-    assert second.close_calls == 0
-
-
-def test_launch_cannot_replace_existing_attached_monitor(monkeypatch):
-    job = _job("run-17")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
-    attached_window = _MonitorWindow()
-    monkeypatch.setattr(
-        controller_module,
-        "create_attached_run_monitor_window",
-        lambda *_args, **_kwargs: attached_window,
-    )
-    controller.open_monitor_window(job.id)
-
-    launch_window = _LaunchWindow()
-    controller.track_launch_window(launch_window)
-    with pytest.raises(ValueError, match="another monitor window"):
-        controller.register_launch_job(job.id, launch_window)
-
-    assert controller._monitor_windows == {job.id: attached_window}
-    assert launch_window in controller._pending_monitor_windows
-    assert attached_window.close_calls == 0
-
-
-def test_failed_first_reload_publishes_later_successful_lifecycle_updates():
-    job = _job("run-17")
-
     class RecoveringSource(_Source):
-        def __init__(self, jobs):
-            super().__init__(jobs)
-            self.fail = True
+        fail = True
 
         def job_changed(self, job_id):
             self.job_changed_calls.append(job_id)
@@ -358,30 +267,50 @@ def test_failed_first_reload_publishes_later_successful_lifecycle_updates():
     )
     controller.track_launch_window(launch_window)
 
+    assert launch_window in controller._pending_monitor_windows
+    assert launch_window in controller._launch_monitor_windows
+    assert controller._monitor_windows == {}
+
     launch_window.persistentJobChanged.emit(job.id)
+
+    assert launch_window not in controller._pending_monitor_windows
     assert controller._monitor_windows == {job.id: launch_window}
+    assert source.job_changed_calls == [job.id]
     assert updates == []
 
     launch_window.persistentJobChanged.emit(job.id)
     assert source.job_changed_calls == [job.id, job.id]
     assert updates == [(job.id, launch_window)]
-
     launch_window.persistentJobChanged.emit(job.id)
     assert updates == [(job.id, launch_window), (job.id, launch_window)]
 
+    def fail_create(*_args, **_kwargs):
+        raise AssertionError("an attached monitor must not be created")
 
-def test_source_change_upserts_job_in_all_bound_views():
-    source = _Source((_job("first"),))
-    controller = PersistentJobsController(source)
-    first = _view()
-    second = _view()
-    controller.bind_view(first)
-    controller.bind_view(second)
+    monkeypatch.setattr(
+        controller_module,
+        "create_attached_run_monitor_window",
+        fail_create,
+    )
+    controller.open_monitor_window(job.id)
+    assert launch_window.show_calls == 1
+    assert launch_window.raise_calls == 1
+    assert launch_window.activate_calls == 1
 
-    source.publish(_job("second", updated_at="2026-10-14T09:00:00+00:00"))
+    second = _LaunchWindow()
+    controller.track_launch_window(second)
+    with pytest.raises(ValueError, match="another monitor window"):
+        controller.register_launch_job(job.id, second)
+    assert controller._monitor_windows == {job.id: launch_window}
+    assert second in controller._pending_monitor_windows
+    assert launch_window.close_calls == second.close_calls == 0
 
-    assert {job.id for job in first.all_jobs} == {"first", "second"}
-    assert {job.id for job in second.all_jobs} == {"first", "second"}
+    source.publish(_job(job.id, state="finished"))
+    source.load_result = lambda *_: pytest.fail("Existing monitor must not reload the result")
+    controller.open_result_window(job.id, _view())
+    assert launch_window.show_calls == 2
+    assert launch_window.raise_calls == 2
+    assert controller._result_windows == {}
 
 
 def test_metadata_updates_do_not_clear_loaded_result(monkeypatch):
@@ -402,80 +331,8 @@ def test_metadata_updates_do_not_clear_loaded_result(monkeypatch):
     assert view.selected_persistent_ref == first_job.id
 
 
-def test_destroyed_view_is_removed_from_controller_registry():
-    source = _Source((_job("run-17"),))
-    controller = PersistentJobsController(source)
-    view = _view()
-    view.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-    controller.bind_view(view)
-
-    assert len(controller._views) == 1
-    view.close()
-    view.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-    assert len(controller._views) == 0
-
-
-def test_modal_result_loading_publishes_only_on_gui_thread(monkeypatch):
-    from threading import get_ident
-
-    _application = QApplication.instance() or QApplication([])
-    gui_thread = get_ident()
-    source = _Source((_job("completed", state="finished"),))
-    result = object()
-    load_threads = []
-    published = []
-
-    def load_result(job_id):
-        assert job_id == "completed"
-        load_threads.append(get_ident())
-        return result
-
-    source.load_result = load_result
-    controller = PersistentJobsController(source)
-    monkeypatch.setattr(
-        controller, "_publish_result",
-        lambda job_id, value, *, select_result: published.append(
-            (get_ident(), job_id, value, select_result)
-        ),
-    )
-    view = _view()
-
-    controller._load_result_requested(view, "completed")
-
-    assert len(load_threads) == 1
-    assert load_threads[0] != gui_thread
-    assert published == [(gui_thread, "completed", result, True)]
-    view.close()
-
-
-def test_untracked_launch_without_id_does_not_break_monitoring_other_run(monkeypatch):
-    _application = QApplication.instance() or QApplication([])
-    job = _job("project-run")
-    controller = PersistentJobsController(_Source((job,)))
-    untracked = _LaunchWindow(SimpleNamespace(record=None))
-    controller.track_launch_window(untracked)
-    created = []
-
-    def create_monitor(*args, **kwargs):
-        window = _MonitorWindow()
-        created.append(window)
-        return window
-
-    monkeypatch.setattr(
-        controller_module, "create_attached_run_monitor_window", create_monitor
-    )
-    controller.open_monitor_window(job.id)
-
-    assert len(created) == 1
-    assert controller._monitor_windows[job.id] is created[0]
-    assert untracked in controller._pending_monitor_windows
-
-
 def test_postprocessing_retry_button_runs_worker_and_adopts_result(monkeypatch):
     from dataclasses import replace
-    _application = QApplication.instance() or QApplication([])
     job = replace(_job('retry', state='failed'), failure_phase='postprocessing')
     source = _Source((job,))
     result = object()
@@ -501,38 +358,9 @@ def test_postprocessing_retry_button_runs_worker_and_adopts_result(monkeypatch):
     assert not view.retry_postprocessing_button.isVisible()
     view.close()
 
-def test_reconnect_action_is_visible_with_explanation_for_unknown_direct_run():
-    _application = QApplication.instance() or QApplication([])
-    job = replace(
-        _job("direct-run", state="unknown"),
-        attachable=False,
-        reattach_unavailable_reason="Direct backend cannot reattach.",
-    )
-    view = _view()
-    view.set_jobs(
-        (job,),
-    )
-    assert not view.monitor_button.isHidden()
-    assert not view.monitor_button.isEnabled()
-    assert not view.reattach_notice.isHidden()
-    assert "Direct backend" in view.reattach_notice.text()
-    assert "status unverified" in view.status_value.text()
-
-
-def test_reconnect_action_is_enabled_for_unknown_supervised_run():
-    _application = QApplication.instance() or QApplication([])
-    view = _view()
-    view.set_jobs(
-        (_job("supervised-run", state="unknown"),),
-    )
-    assert not view.monitor_button.isHidden()
-    assert view.monitor_button.isEnabled()
-    assert view.reattach_notice.isHidden()
-
-
 def test_unknown_run_can_be_forgotten_only_after_dangerous_confirmation(monkeypatch):
-    _app = QApplication.instance() or QApplication([])
-    job = _job("unresolved", state="unknown")
+    job = replace(_job("unresolved", state="unknown"),
+                  attachable=False, reattach_unavailable_reason="Direct backend cannot reattach.")
     source = _Source((job,))
     calls = []
 
@@ -546,6 +374,16 @@ def test_unknown_run_can_be_forgotten_only_after_dangerous_confirmation(monkeypa
     controller = PersistentJobsController(source)
     view = _view()
     controller.bind_view(view)
+    assert not view.monitor_button.isHidden()
+    assert not view.monitor_button.isEnabled()
+    assert not view.reattach_notice.isHidden()
+    assert "Direct backend" in view.reattach_notice.text()
+    assert "status unverified" in view.status_value.text()
+    view.set_jobs((_job("supervised-run", state="unknown"),))
+    assert not view.monitor_button.isHidden()
+    assert view.monitor_button.isEnabled()
+    assert view.reattach_notice.isHidden()
+    view.set_jobs((job,))
     monkeypatch.setattr(controller_module, "run_modal_task", lambda _view, fn, **_kwargs: fn())
     confirmations = []
 
@@ -563,7 +401,6 @@ def test_unknown_run_can_be_forgotten_only_after_dangerous_confirmation(monkeypa
 
 
 def test_cancel_uses_native_backend_and_keeps_history(monkeypatch):
-    _app = QApplication.instance() or QApplication([])
     job = replace(_job("active"), cancelable=True)
     source = _Source((job,))
     calls = []
@@ -580,7 +417,6 @@ def test_cancel_uses_native_backend_and_keeps_history(monkeypatch):
 
 
 def test_delete_file_selection_is_explicit_and_displays_shared_references(monkeypatch, tmp_path):
-    _app = QApplication.instance() or QApplication([])
     from datetime import datetime
     from PyQt6.QtCore import Qt
     import os
@@ -591,9 +427,13 @@ def test_delete_file_selection_is_explicit_and_displays_shared_references(monkey
     shared = tmp_path / "shared.pot"
     own.write_text("output")
     shared.write_text("shared")
+    extras = tuple(tmp_path / f"result_{i:02d}.dos" for i in range(24))
+    for i, path in enumerate(extras):
+        path.write_text("result")
+        os.utime(path, (1_700_000_000 + i * 60,) * 2)
     os.utime(own, (1_700_000_000, 1_700_000_000))
     source.referenced_file_deletion = lambda _job_id: FileDeletionPlan(
-        (str(own),), (str(shared),), (), (), ("/remote/output.dos",),
+        (str(own), *map(str, extras)), (str(shared),), (), (), ("/remote/output.dos",),
         shared_referrers=((str(shared), ("Run other (Fe-SCF, project 123)",)),),
     )
     calls = []
@@ -608,28 +448,37 @@ def test_delete_file_selection_is_explicit_and_displays_shared_references(monkey
         assert dialog.select_all_button.isEnabled()
         assert dialog.select_unshared_button.isEnabled()
         tree = dialog.file_table
-        assert tree.topLevelItemCount() == 3
+        assert tree.topLevelItemCount() == 27
         first = tree.topLevelItem(0)
         assert first.text(0) == str(own)
         assert first.text(1) == datetime.fromtimestamp(
             own.stat().st_mtime
         ).strftime("%Y-%m-%d %H:%M:%S")
         assert first.checkState(0) == Qt.CheckState.Unchecked
-        shared_row = tree.topLevelItem(1)
+        last = tree.topLevelItem(24)
+        assert last.text(0) == str(extras[-1])
+        assert last.text(1) == datetime.fromtimestamp(extras[-1].stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        shared_row = tree.topLevelItem(25)
         assert shared_row.text(0) == str(shared)
         assert "Shared" in shared_row.text(2)
         assert "Run other" in shared_row.toolTip(2)
-        assert tree.topLevelItem(2).text(2) == "SSH — checking"
+        assert tree.topLevelItem(26).text(2) == "SSH — checking"
         return dialog.DialogCode.Accepted
 
+    monkeypatch.setattr(DeleteRunRecordDialog, "exec", lambda dialog: dialog.DialogCode.Rejected)
+    view.forgetRequested.emit(job.id)
+    assert calls == []
     monkeypatch.setattr(DeleteRunRecordDialog, "exec", prompt_record_only)
     view.forgetRequested.emit(job.id)
     assert calls == [(job.id, {"force": False})]
 
     def prompt_select_unshared(dialog):
         dialog.select_unshared_button.click()
-        assert dialog.selected_files == (str(own),)
+        assert set(dialog.selected_files) == {str(own), *map(str, extras)}
         assert dialog.selected_shared_files == ()
+        dialog.select_none_button.click()
+        dialog.file_table.topLevelItem(0).setCheckState(0, Qt.CheckState.Checked)
+        assert dialog.selected_files == (str(own),)
         assert dialog.confirm_button.text() == "Delete run record and 1 file(s)"
         return dialog.DialogCode.Accepted
 
@@ -648,7 +497,9 @@ def test_delete_file_selection_is_explicit_and_displays_shared_references(monkey
 
     def prompt_select_shared(dialog):
         dialog.select_all_button.click()
-        assert dialog.selected_files == tuple(sorted((str(own), str(shared))))
+        assert set(dialog.selected_files) == {str(own), str(shared), *map(str, extras)}
+        assert all(dialog.file_table.topLevelItem(i).checkState(0) == Qt.CheckState.Checked
+                   for i in range(26))
         assert dialog.selected_shared_files == (str(shared),)
         assert "WARNING" in dialog.selection_summary.text()
         dialog.select_none_button.click()
@@ -661,7 +512,6 @@ def test_delete_file_selection_is_explicit_and_displays_shared_references(monkey
 
 
 def test_shared_file_requires_second_confirmation(monkeypatch, tmp_path):
-    _app = QApplication.instance() or QApplication([])
     from PyQt6.QtWidgets import QMessageBox
 
     path = tmp_path / "shared.out"
@@ -692,66 +542,7 @@ def test_shared_file_requires_second_confirmation(monkeypatch, tmp_path):
     dialog.close()
 
 
-def test_deletion_dialog_cancel_has_no_effect(monkeypatch):
-    _app = QApplication.instance() or QApplication([])
-    job = _job("finished", state="finished")
-    source = _Source((job,))
-    source.forget = lambda *_args, **_kwargs: pytest.fail("must not forget")
-    controller = PersistentJobsController(source)
-    view = _view()
-    controller.bind_view(view)
-    monkeypatch.setattr(
-        DeleteRunRecordDialog, "exec",
-        lambda dialog: dialog.DialogCode.Rejected,
-    )
-    view.forgetRequested.emit(job.id)
-    assert source.job(job.id) is job
-
-
-def test_deletion_dialog_lists_all_files_and_last_modified_dates(tmp_path):
-    _app = QApplication.instance() or QApplication([])
-    from datetime import datetime
-    from PyQt6.QtCore import Qt
-    import os
-
-    paths = tuple(tmp_path / f"result_{index:02d}.dos" for index in range(24))
-    for index, path in enumerate(paths):
-        path.write_text(f"result {index}")
-        os.utime(path, (1_700_000_000 + index * 60,) * 2)
-    plan = FileDeletionPlan(tuple(str(path) for path in paths), (), (), (), ())
-    dialog = DeleteRunRecordDialog(_job("complete", state="finished"), plan)
-    assert dialog.file_table.topLevelItemCount() == 24
-    assert not dialog.delete_files
-
-    first = dialog.file_table.topLevelItem(0)
-    last = dialog.file_table.topLevelItem(23)
-    assert first.text(0) == str(paths[0])
-    assert first.text(1) == datetime.fromtimestamp(
-        paths[0].stat().st_mtime
-    ).strftime("%Y-%m-%d %H:%M:%S")
-    assert last.text(0) == str(paths[-1])
-    assert last.text(1) == datetime.fromtimestamp(
-        paths[-1].stat().st_mtime
-    ).strftime("%Y-%m-%d %H:%M:%S")
-
-    dialog.select_all_button.click()
-    assert dialog.delete_files
-    assert len(dialog.selected_files) == 24
-    assert all(
-        dialog.file_table.topLevelItem(i).checkState(0) == Qt.CheckState.Checked
-        for i in range(24)
-    )
-    dialog.select_none_button.click()
-    assert dialog.selected_files == ()
-    # Each individual checkbox can be changed independently.
-    dialog.file_table.topLevelItem(5).setCheckState(0, Qt.CheckState.Checked)
-    assert dialog.selected_files == (str(paths[5]),)
-    dialog.close()
-
-
-
 def test_ssh_preview_does_not_disable_local_selection(tmp_path):
-    _app = QApplication.instance() or QApplication([])
     from PyQt6.QtCore import Qt
 
     local = tmp_path / "local.out"
@@ -778,25 +569,10 @@ def test_ssh_preview_does_not_disable_local_selection(tmp_path):
     assert dialog.file_table.topLevelItem(0).flags() & checkable
     assert dialog.file_table.topLevelItem(1).flags() & checkable
     assert not (dialog.file_table.topLevelItem(2).flags() & checkable)
-    dialog.select_none()
-    assert dialog.selected_files == dialog.selected_remote_files == ()
-    dialog.close()
-
-
-def test_shared_ssh_files_are_not_bulk_selected_as_unshared(tmp_path):
-    _app = QApplication.instance() or QApplication([])
-    from PyQt6.QtWidgets import QMessageBox
-    local = tmp_path / "own.out"
-    local.write_text("local")
-    remote = "/remote/Fe.pot"
-    dialog = DeleteRunRecordDialog(
-        _job("done", state="finished"),
-        FileDeletionPlan((str(local),), (), (), (), (remote,)),
-    )
     dialog.set_remote_preview(RemoteFileReview(
-        "cluster", (FileDeletionSnapshot(remote, 1700000000000000000, 5, 1, 2),),
-        shared=(remote,),
-        referrers=((remote, ("Run second (DOS, project B)",)),),
+        "cluster", (FileDeletionSnapshot(remote, 1_700_000_000_000_000_000, 8, 1, 3),),
+        shared=(remote,), referrers=((remote, ("Run second (DOS, project B)",)),),
+        unavailable=((missing, "missing"),),
     ))
     dialog.select_unshared_files()
     assert dialog.selected_files == (str(local),)
@@ -804,11 +580,12 @@ def test_shared_ssh_files_are_not_bulk_selected_as_unshared(tmp_path):
     dialog.select_all_files()
     assert dialog.selected_remote_shared_files == (remote,)
     assert "Run second" in dialog.file_table.topLevelItem(1).toolTip(2)
+    dialog.select_none()
+    assert dialog.selected_files == dialog.selected_remote_files == ()
     dialog.close()
 
 
 def test_ssh_cleanup_starts_only_after_local_record_removal(monkeypatch, tmp_path):
-    _app = QApplication.instance() or QApplication([])
     job = _job("finished", state="finished")
     source = _Source((job,))
     own = tmp_path / "output.out"
@@ -870,7 +647,6 @@ def test_ssh_cleanup_starts_only_after_local_record_removal(monkeypatch, tmp_pat
 def test_local_directory_shows_children_and_requires_recursive_confirmation(
     monkeypatch, tmp_path,
 ):
-    _app = QApplication.instance() or QApplication([])
     from PyQt6.QtWidgets import QMessageBox
     from ase2sprkkr_gui.gui.application.run_file_deletion import plan_file_deletion
 
@@ -904,7 +680,6 @@ def test_local_directory_shows_children_and_requires_recursive_confirmation(
 
 
 def test_remote_directory_tree_preview_is_not_confused_with_local_file(tmp_path):
-    _app = QApplication.instance() or QApplication([])
     from PyQt6.QtCore import Qt
 
     path = "/scratch/TAUDIR"
@@ -931,83 +706,58 @@ def test_remote_directory_tree_preview_is_not_confused_with_local_file(tmp_path)
     dialog.close()
 
 
-def test_open_job_by_id_follows_unfinished_run(monkeypatch):
-    _application = QApplication.instance() or QApplication([])
+def test_open_job_by_id_follows_run_then_loads_completed_result(monkeypatch):
     job = _job("run-17")
     source = _Source((job,))
     controller = PersistentJobsController(source)
     opened = []
     monkeypatch.setattr(controller, "open_monitor_window", opened.append)
     parent = QWidget()
+    view = _view()
+    controller.bind_view(view)
+    view._show_job(job)
+    assert view.open_result_window_button.isHidden()
 
     assert controller.open_job(job.id, parent)
     assert opened == [job.id]
     assert source.job_changed_calls == [job.id]
-    parent.close()
-
-
-def test_open_job_by_id_loads_completed_result(monkeypatch):
-    _application = QApplication.instance() or QApplication([])
-    job = _job("run-17", state="finished")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
+    finished = _job(job.id, state="finished")
+    source.publish(finished)
+    view._show_job(finished)
+    assert not view.open_result_window_button.isHidden()
     loaded = []
     monkeypatch.setattr(
         controller, "_load_result_requested",
         lambda parent, job_id: loaded.append((parent, job_id)),
     )
-    parent = QWidget()
-
     assert controller.open_job(job.id, parent)
     assert loaded == [(parent, job.id)]
-    parent.close()
-
-
-def test_open_job_by_id_missing_or_unattachable_warns(monkeypatch):
-    _application = QApplication.instance() or QApplication([])
-    job = _job("run-17", state="running")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
-    parent = QWidget()
     warnings = []
-    monkeypatch.setattr(
-        controller_module.QMessageBox, "warning",
-        lambda _parent, title, message: warnings.append((title, message)),
-    )
+    monkeypatch.setattr(controller_module.QMessageBox, "warning",
+                        lambda _parent, title, message: warnings.append((title, message)))
     assert not controller.open_job("no-such-id", parent)
     assert "not found" in warnings[-1][1]
-    source.publish(replace(job, attachable=False,
-                           reattach_unavailable_reason="No saved backend identity"))
+    source.publish(replace(job, attachable=False, reattach_unavailable_reason="No saved backend identity"))
     assert not controller.open_job(job.id, parent)
     assert warnings[-1] == ("Cannot Follow Job", "No saved backend identity")
-    parent.close()
-
-
-def test_open_job_download_failure_explains_retry(monkeypatch):
-    _application = QApplication.instance() or QApplication([])
-    job = _job("run-17", state="failed")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
-    parent = QWidget()
-    warnings = []
-    monkeypatch.setattr(
-        controller_module.QMessageBox, "warning",
-        lambda _parent, title, message: warnings.append((title, message)),
-    )
+    job = _job(job.id, state="failed")
+    source.publish(job)
     assert job.can_retry_download
     assert not controller.open_job(job.id, parent)
     assert "Retry download" in warnings[-1][1]
     parent.close()
 
 
-def test_completed_job_can_reopen_result_window_without_restart(monkeypatch, tmp_path):
-    app = QApplication.instance() or QApplication([])
+@pytest.mark.parametrize("saved_stdout", [False, True])
+def test_completed_job_reuses_open_result_window_and_recreates_closed_window(monkeypatch, tmp_path, saved_stdout):
+    app = QApplication.instance()
     job = _job("finished-run", state="finished")
     source = _Source((job,))
     output = tmp_path / "Fe_SCF.out"
-    output.write_text("native SCF stdout\n", encoding="utf-8")
+    if saved_stdout:
+        output.write_text("native SCF stdout\n", encoding="utf-8")
     result = SimpleNamespace(output_values={}, result_values={}, output_file=output)
-    loads = []
+    loads, created = [], []
     source.load_result = lambda job_id: (loads.append(job_id), result)[1]
     controller = PersistentJobsController(source)
     view = _view()
@@ -1015,114 +765,34 @@ def test_completed_job_can_reopen_result_window_without_restart(monkeypatch, tmp
     view._show_job(job)
     assert not view.open_result_window_button.isHidden()
 
-    created = []
-
-    class ResultWindow(_MonitorWindow):
-        def __init__(self, value, *, title, saved_output=None, task_name=None):
-            super().__init__()
-            assert value is result
-            assert "Fe-SCF" in title
-            assert task_name == "SCF"
-            assert saved_output.warning is None
-            assert saved_output.text == "native SCF stdout\n"
-            created.append(self)
-
-    def modal_task(_parent, operation, *, on_success, **_kwargs):
-        return on_success(operation())
-
-    monkeypatch.setattr(controller_module, "CompletedResultWindow", ResultWindow)
-    monkeypatch.setattr(controller_module, "run_modal_task", modal_task)
-
-    view.open_result_window_button.click()
-    view.showResultWindowRequested.emit(job.id)
-
-    assert loads == [job.id]
-    assert len(created) == 1
-    assert created[0].show_calls == 2
-    assert created[0].raise_calls == 2
-    assert controller._result_windows[job.id] is created[0]
-    assert controller._monitor_windows == {}
-    app.processEvents()
-
-
-def test_completed_job_reuses_original_monitor_instead_of_reloading(monkeypatch):
-    _app = QApplication.instance() or QApplication([])
-    job = _job("finished-run", state="finished")
-    source = _Source((job,))
-    controller = PersistentJobsController(source)
-    view = _view()
-    controller.bind_view(view)
-    monitor = _MonitorWindow()
-    controller._monitor_windows[job.id] = monitor
-
-    def unexpected_load(_job_id):
-        raise AssertionError("Result must not be parsed again with a live monitor")
-
-    source.load_result = unexpected_load
-    controller.open_result_window(job.id, view)
-
-    assert monitor.show_calls == 1
-    assert monitor.raise_calls == 1
-    assert controller._result_windows == {}
-
-
-def test_result_window_is_not_offered_for_active_or_pending_download_results():
-    _app = QApplication.instance() or QApplication([])
-    running = _job("running")
-    finished = _job("finished", state="finished")
-    download_failed = _job("download-failed", state="failed")
-    source = _Source((running, finished, download_failed))
-    controller = PersistentJobsController(source)
-    view = _view()
-    controller.bind_view(view)
-
-    view._show_job(running)
-    assert view.open_result_window_button.isHidden()
-    view._show_job(download_failed)
-    assert view.open_result_window_button.isHidden()
-    view._show_job(finished)
-    assert not view.open_result_window_button.isHidden()
-
-
-def test_closed_result_window_can_be_created_again(monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    job = _job("finished-run", state="finished")
-    source = _Source((job,))
-    result = SimpleNamespace(output_values={}, result_values={})
-    source.load_result = lambda _job_id: result
-    controller = PersistentJobsController(source)
-    parent = _view()
-    controller.bind_view(parent)
-
-    created = []
-
     class ResultWindow(QWidget):
         def __init__(self, value, *, title, saved_output=None, task_name=None):
             super().__init__()
             assert value is result
-            assert task_name == "SCF"
-            assert saved_output.warning is not None
+            assert "Fe-SCF" in title and task_name == "SCF"
+            assert (saved_output.warning is None) is saved_stdout
+            if saved_stdout:
+                assert saved_output.text == "native SCF stdout\n"
             self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             created.append(self)
 
     monkeypatch.setattr(controller_module, "CompletedResultWindow", ResultWindow)
-    monkeypatch.setattr(
-        controller_module, "run_modal_task",
-        lambda _parent, operation, *, on_success, **kwargs: on_success(operation()),
-    )
-
-    controller.open_result_window(job.id, parent)
+    monkeypatch.setattr(controller_module, "run_modal_task",
+                        lambda _parent, operation, *, on_success, **kwargs: on_success(operation()))
+    view.open_result_window_button.click()
+    view.showResultWindowRequested.emit(job.id)
+    assert loads == [job.id]
     assert len(created) == 1
-    created[-1].close()
+    assert controller._result_windows[job.id] is created[0]
+    assert controller._monitor_windows == {}
+    created[0].close()
     app.processEvents()
     assert job.id not in controller._result_windows
-
-    controller.open_result_window(job.id, parent)
+    controller.open_result_window(job.id, view)
     assert len(created) == 2
-    assert controller._result_windows[job.id] is created[-1]
-    created[-1].close()
+    assert controller._result_windows[job.id] is created[1]
+    created[1].close()
     app.processEvents()
-
 
 
 def test_one_controller_owns_both_stores_without_session_history_rows(monkeypatch, tmp_path, make_job_source):
@@ -1151,6 +821,9 @@ def test_one_controller_owns_both_stores_without_session_history_rows(monkeypatc
     controller.open_monitor_window("session/same")
     assert controller._monitor_windows == {"same": first, "session/same": second}
     assert set(controller.monitor_windows()) == {first, second}
+    for window in (first, second):
+        assert window not in controller._pending_monitor_windows
+        assert window.show_calls == window.raise_calls == window.activate_calls == 1
 
     updated = memory.transition(memory.store.get("same"), state="failed")
     source.job_changed(updated)
@@ -1182,6 +855,9 @@ def test_recovery_reuses_normal_monitor_registry_and_skips_live_launches(monkeyp
         return window
 
     monkeypatch.setattr(controller_module, "create_attached_run_monitor_window", create_monitor)
+    monkeypatch.setattr(controller, "retry_download", lambda *a: pytest.fail("unexpected download retry"))
+    controller.restore_window(failed.id, None)
+    assert not created
     controller.recover_incomplete()
     controller.recover_incomplete()
 
@@ -1199,16 +875,3 @@ def test_recovery_reuses_normal_monitor_registry_and_skips_live_launches(monkeyp
     assert app is QApplication.instance()
 
 
-def test_restoring_windows_does_not_retry_terminal_download(monkeypatch):
-    failed = _job("failed-download", state="failed")
-    running = _job("running")
-    source = _Source((failed, running))
-    controller = PersistentJobsController(source)
-    calls = []
-    monkeypatch.setattr(controller, "retry_download", lambda job_id: calls.append(("retry", job_id)))
-    monkeypatch.setattr(controller, "open_result_window", lambda job_id, parent: calls.append(("result", job_id)))
-    monkeypatch.setattr(controller, "open_monitor_window", lambda job_id: calls.append(("monitor", job_id)))
-
-    controller.restore_window(failed.id, None)
-    controller.restore_window(running.id, None)
-    assert calls == [("monitor", running.id)]

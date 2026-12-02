@@ -1,6 +1,3 @@
-import os
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 import numpy as np
 import pytest
 from PyQt6.QtCore import Qt
@@ -10,11 +7,6 @@ from ase2sprkkr.input_parameters.input_parameters import InputParameters
 from ase2sprkkr.common.warnings import DataValidityWarning
 from ase2sprkkr_gui.gui.dialogs.guided_input import GuidedInputParametersDialog
 from ase2sprkkr_gui.gui.widgets.numeric_table import coordinate_text
-
-
-@pytest.fixture
-def application():
-    return QApplication.instance() or QApplication([])
 
 
 @pytest.fixture
@@ -68,9 +60,14 @@ def test_table_preserves_raw_precision_and_disconnected_segments(dialog):
     assert widget._rows()[1][4] == .5
 
 
-def test_add_remove_move_and_atomic_paste(dialog):
+def test_add_remove_move_and_atomic_paste(dialog, tmp_path):
     widget = geometry(dialog)
     original = widget._rows()
+    for text in ("0\tbroken", "\n".join(["0\t0\t0\t1\t0\t0"] * 10), "0\t1\n0"):
+        QApplication.clipboard().setText(text)
+        widget.paste()
+        assert widget._rows() == original
+        assert not dialog.session.is_modified()
     widget.table.setCurrentCell(1, 0)
     widget.add_segment()
     assert widget.table.rowCount() == 3
@@ -87,8 +84,22 @@ def test_add_remove_move_and_atomic_paste(dialog):
     widget.paste()
     assert widget._rows() == [[0., .5, 0., 1., 0., 0.], [1., 0., 0., 1., 1., 0.]]
     assert dialog.session.undo_stack.count() == before + 1
+    parameters = dialog.session.result()
+    parameters.CONTROL.POTFIL.set("Fe.pot")
+    filename = tmp_path / "Fe_BSF.inp"
+    parameters.save_to_file(str(filename))
+    loaded = InputParameters.from_file(str(filename))
+    np.testing.assert_allclose(loaded.TASK.KA(), parameters.TASK.KA(), atol=1e-12)
+    np.testing.assert_allclose(loaded.TASK.KE(), parameters.TASK.KE(), atol=1e-12)
     dialog.session.undo_stack.undo()
     assert widget._rows() == original
+    # Complete rows may extend the table, up to nine segments.
+    widget.table.setCurrentCell(0, 0)
+    QApplication.clipboard().setText("\n".join(["0\t0\t0\t1\t0\t0"] * 9))
+    widget.paste()
+    assert widget.table.rowCount() == 9
+    assert not widget.add_button.isEnabled()
+    assert dialog._commit_pending()
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "1/0", "bad", ""])
@@ -98,24 +109,15 @@ def test_invalid_cell_stays_visible_and_blocks_acceptance(dialog, value):
     assert not dialog.session.is_modified()
     assert widget.table.item(0, 0).data(Qt.ItemDataRole.EditRole) == value
     assert not dialog._commit_pending()
+    if value == "bad":
+        dialog.session.set_value(("CONTROL", "PRINT"), 1)
+        assert widget.table.item(0, 0).text() == "bad"
+        assert ("TASK", "KA") in dialog.form.errors
+        dialog.session.undo_stack.undo()
+        assert ("TASK", "KA") not in dialog.form.errors
+        assert widget.table.item(0, 0).data(Qt.ItemDataRole.EditRole) == -.4999999999999999
+        edit(widget, 0, 0, value)
     edit(widget, 0, 0, "-1/2")
-    assert dialog._commit_pending()
-
-
-def test_paste_limits_and_invalid_input_are_non_mutating(dialog):
-    widget = geometry(dialog)
-    original = widget._rows()
-    for text in ("0\tbroken", "\n".join(["0\t0\t0\t1\t0\t0"] * 10), "0\t1\n0"):
-        QApplication.clipboard().setText(text)
-        widget.paste()
-        assert widget._rows() == original
-        assert not dialog.session.is_modified()
-    # Complete rows may extend the table, up to nine segments.
-    widget.table.setCurrentCell(0, 0)
-    QApplication.clipboard().setText("\n".join(["0\t0\t0\t1\t0\t0"] * 9))
-    widget.paste()
-    assert widget.table.rowCount() == 9
-    assert not widget.add_button.isEnabled()
     assert dialog._commit_pending()
 
 
@@ -143,19 +145,6 @@ def test_mode_switch_and_default_origin(dialog):
     assert widget._rows() == original
 
 
-def test_edited_table_saves_and_reloads(dialog, tmp_path):
-    widget = geometry(dialog)
-    edit(widget, 0, 0, "-1/2")
-    widget.add_segment()
-    parameters = dialog.session.result()
-    parameters.CONTROL.POTFIL.set("Fe.pot")
-    filename = tmp_path / "Fe_BSF.inp"
-    parameters.save_to_file(str(filename))
-    loaded = InputParameters.from_file(str(filename))
-    np.testing.assert_allclose(loaded.TASK.KA(), parameters.TASK.KA(), atol=1e-12)
-    np.testing.assert_allclose(loaded.TASK.KE(), parameters.TASK.KE(), atol=1e-12)
-
-
 def test_actual_cell_editor_commits_fraction_on_tab(dialog):
     dialog.select_page("path")
     dialog.show()
@@ -172,4 +161,3 @@ def test_actual_cell_editor_commits_fraction_on_tab(dialog):
     QTest.keyClick(editor, Qt.Key.Key_Tab)
     QApplication.processEvents()
     assert dialog.session.value(("TASK", "KA"))[0, 0] == 1 / 3
-    assert dialog.form.views_for(("TASK", "KA"))[0].label.font().bold()

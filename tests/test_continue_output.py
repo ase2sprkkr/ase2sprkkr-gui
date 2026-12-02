@@ -85,24 +85,6 @@ def test_continue_output_activates_state_and_reuses_same_result(tmp_path, monkey
     assert not controller.has_unsaved_structure
 
 
-def test_restart_after_continue_resets_effective_scf_status(tmp_path, monkeypatch):
-    output = tmp_path / "SCF.out"
-    output.write_text("calculation", encoding="utf-8")
-    loaded = _loaded_scf(output)
-    monkeypatch.setattr(file_flows, "load_result_file", lambda _path, **_kwargs: loaded)
-
-    controller = WorkspaceController()
-    recent = RecentFiles(tmp_path / "recent.json")
-    assert file_flows.continue_output(controller, recent, output, None)
-
-    controller.use_for_new_calculation(
-        expected_structure_generation=controller.structure_generation
-    )
-
-    assert controller.restarted
-    assert controller.scf_status() == "START"
-
-
 def test_workflow_keeps_semantic_scf_action_after_continue_and_restart(
     tmp_path, monkeypatch
 ):
@@ -144,6 +126,8 @@ def test_workflow_keeps_semantic_scf_action_after_continue_and_restart(
     )
     application.processEvents()
     assert scf_command in _commands(window)
+    assert gui.controller.restarted
+    assert gui.controller.scf_status() == "START"
     window.close()
 
 
@@ -190,28 +174,17 @@ def test_cached_output_rejects_rewrite_between_lookup_and_publication(tmp_path):
     with pytest.raises(OutputVersionChanged, match="changed after it was read"):
         controller.adopt_external_result(cached)
     assert controller.result_store.results == (record,)
-
-
-def test_overwritten_output_path_creates_new_result(tmp_path):
-    output = tmp_path / "SCF.out"
-    output.write_text("first", encoding="utf-8")
-    controller = WorkspaceController()
-
-    first = controller.adopt_external_result(_loaded_scf(output)).record
-    assert first is not None
-
-    output.write_text("a different second calculation", encoding="utf-8")
     second = controller.adopt_external_result(_loaded_scf(output)).record
-
     assert second is not None
-    assert second.id != first.id
+    assert second.id != record.id
     assert len(controller.result_store.results) == 2
 
 
-def test_continue_output_reports_potential_error_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("broken", [True, False])
+def test_continue_output_reports_missing_state_once(tmp_path, monkeypatch, broken):
     output = tmp_path / "SCF.out"
     output.write_text("calculation", encoding="utf-8")
-    broken_potential = tmp_path / "SCF.pot"
+    broken_potential = tmp_path / "SCF.pot" if broken else None
     loaded = LoadedResult(
         result=SimpleNamespace(
             task_name="scf",
@@ -221,7 +194,7 @@ def test_continue_output_reports_potential_error_once(tmp_path, monkeypatch):
         output_path=output,
         potential_path=broken_potential,
         atoms=None,
-        potential_error=ValueError("invalid POT section"),
+        potential_error=ValueError("invalid POT section") if broken else None,
         directory=str(tmp_path),
         input_parameters=None,
     )
@@ -240,44 +213,13 @@ def test_continue_output_reports_potential_error_once(tmp_path, monkeypatch):
     assert len(warnings) == 1
     title, message = warnings[0]
     assert title == "Cannot Continue Calculation"
-    assert "invalid POT section" in message
     assert "no reusable calculation state" in message
-    assert message.index("invalid POT section") < message.index("no reusable calculation state")
+    if broken:
+        assert message.index("invalid POT section") < message.index("no reusable calculation state")
+    else:
+        assert "potential could not be loaded" not in message
     assert len(controller.result_store.results) == 1
     assert controller.state_id is None
-
-
-def test_continue_output_without_reconstructable_structure_reports_one_warning(
-    tmp_path, monkeypatch
-):
-    output = tmp_path / "SCF.out"
-    loaded = LoadedResult(
-        result=SimpleNamespace(
-            task_name="scf",
-            produces_potential=True,
-            output_values={},
-        ),
-        output_path=output,
-        potential_path=None,
-        atoms=None,
-        potential_error=None,
-        directory=str(tmp_path),
-        input_parameters=None,
-    )
-    monkeypatch.setattr(file_flows, "load_result_file", lambda _path, **_kwargs: loaded)
-    warnings = []
-    monkeypatch.setattr(
-        file_flows.QMessageBox,
-        "warning",
-        lambda _parent, title, message: warnings.append((title, message)),
-    )
-
-    controller = WorkspaceController()
-    recent = RecentFiles(tmp_path / "recent.json")
-    assert not file_flows.continue_output(controller, recent, output, None)
-    assert len(warnings) == 1
-    assert "no reusable calculation state" in warnings[0][1]
-    assert "potential could not be loaded" not in warnings[0][1]
 
 
 def test_continue_finishes_state_and_recent_history_under_working(tmp_path, monkeypatch):

@@ -57,20 +57,6 @@ def _source(make_job_source, *records, projects=None):
     ), store
 
 
-def test_plan_covers_inputs_outputs_caches_and_streams(tmp_path):
-    paths = [tmp_path / name for name in ("in.inp", "out.dos", "cache.pot", "stderr.log")]
-    for path in paths:
-        path.write_text("test")
-    manifest = FileManifest(
-        inputs=(FileEntry(local_path=str(paths[0])),),
-        outputs=(FileEntry(local_path=str(paths[1])),),
-        caches=(CacheEntry(file=FileEntry(local_path=str(paths[2]))),),
-        stderr=FileEntry(local_path=str(paths[3])),
-        stdout=FileEntry(local_path=str(paths[1])),
-    )
-    assert referenced_local_paths(manifest, str(tmp_path)) == tuple(sorted(map(str, paths)))
-
-
 def test_plan_skips_shared_symlinks_directories_and_missing_files(tmp_path):
     own = tmp_path / "own.out"
     shared = tmp_path / "shared.pot"
@@ -97,17 +83,29 @@ def test_plan_skips_shared_symlinks_directories_and_missing_files(tmp_path):
     delete_local_files(plan.files, snapshots=plan.snapshots)
     assert not own.exists()
     assert shared.exists() and link.is_symlink() and directory.exists()
+    own.write_text("data")  # Check a live symlink, not only a dangling one.
+    plan = plan_file_deletion((str(link),), other_references=(str(link),))
+    assert plan.selectable_files == ()
+    assert plan.unsafe == (str(link),)
 
 
 def test_run_cleanup_keeps_files_referenced_by_other_runs(tmp_path, make_job_source):
     own = tmp_path / "own.dos"
     shared = tmp_path / "shared.pot"
+    unselected = tmp_path / "unselected.pot"
+    cache, stderr = tmp_path / "cache.pot", tmp_path / "stderr.log"
+    for path in (cache, stderr):
+        path.write_text("data")
+    unselected.write_text("unselected")
     own.write_text("own")
     shared.write_text("shared")
     first = _record(
         "first", tmp_path,
         FileManifest(
             inputs=(FileEntry(local_path=str(shared)),),
+            outputs=(FileEntry(local_path=str(unselected)), FileEntry(local_path=str(own))),
+            caches=(CacheEntry(file=FileEntry(local_path=str(cache))),),
+            stderr=FileEntry(local_path=str(stderr)),
             stdout=FileEntry(local_path=str(own), remote_path="/remote/own.dos"),
         ),
     )
@@ -117,16 +115,18 @@ def test_run_cleanup_keeps_files_referenced_by_other_runs(tmp_path, make_job_sou
     )
     source, store = _source(make_job_source, first, second)
     plan = source.referenced_file_deletion("first")
-    assert plan.files == (str(own),)
+    assert set(plan.files) == {str(own), str(unselected), str(cache), str(stderr)}
+    assert referenced_local_paths(first.files, str(tmp_path)) == tuple(sorted(map(str, (own, shared, unselected, cache, stderr))))
     assert plan.shared == (str(shared),)
     assert "/remote/own.dos" in plan.remote
 
     source.forget(
-        "first", delete_files=True, expected_files=plan.files,
-        expected_file_snapshots=plan.snapshots,
+        "first", delete_files=True, expected_files=(str(own),),
+        expected_file_snapshots=tuple(snapshot for snapshot in plan.snapshots if snapshot.path == str(own)),
     )
     assert not own.exists()
     assert shared.exists()
+    assert unselected.exists() and cache.exists() and stderr.exists()
     assert "first" not in store.records
     assert source.job("first") is None
 
@@ -178,102 +178,60 @@ def test_cleanup_requires_confirmed_current_preview(tmp_path, make_job_source):
         )
     assert output.exists()
     assert "first" in store.records
-
-
-def test_run_record_only_keeps_referenced_files(tmp_path, make_job_source):
-    output = tmp_path / "one.out"
-    output.write_text("data")
-    first = _record(
-        "first", tmp_path, FileManifest(stdout=FileEntry(local_path=str(output))),
-    )
-    source, store = _source(make_job_source, first)
+    with pytest.raises(RuntimeError, match="Shared file references changed"):
+        source.forget(first.id, delete_files=True, expected_files=plan.files,
+                      expected_file_snapshots=plan.snapshots, allow_shared_files=True)
+    assert output.exists() and "first" in store.records
     source.forget(first.id)
-    assert output.exists()
-    assert "first" not in store.records
+    assert output.exists() and "first" not in store.records
 
 
-def test_imported_result_can_delete_its_file_but_not_other_references(tmp_path, make_job_source):
+@pytest.mark.parametrize("shared", [False, True])
+def test_imported_result_can_delete_only_unshared_output(tmp_path, make_job_source, shared):
     projects = ProjectRepository(tmp_path / "projects")
     project = projects.create("Project")
     output = tmp_path / "old.out"
     output.write_text("imported")
-    assign(
-        projects, [SimpleNamespace(output_path=output, output_version=None)],
-        project.id,
-    )
-    source, _store = _source(make_job_source, projects=projects)
+    assign(projects, [SimpleNamespace(output_path=output, output_version=None)], project.id)
+    runs = [_record("run", tmp_path, FileManifest(stdout=FileEntry(local_path=str(output))))] if shared else []
+    source, _store = _source(make_job_source, *runs, projects=projects)
     imported = next(job for job in source.jobs() if job.imported_path is not None)
     plan = source.referenced_file_deletion(imported.id)
-    assert plan.files == (str(output),)
-    source.forget(
-        imported.id, delete_files=True, expected_files=plan.files,
-        expected_file_snapshots=plan.snapshots,
-    )
-    assert not output.exists()
+    if shared:
+        assert plan.files == ()
+        assert plan.shared == (str(output),)
+        source.forget(imported.id)
+    else:
+        assert plan.files == (str(output),)
+        source.forget(imported.id, delete_files=True, expected_files=plan.files,
+                      expected_file_snapshots=plan.snapshots)
+    assert output.exists() is shared
     assert source.job(imported.id) is None
 
 
-def test_imported_reference_cannot_delete_a_tracked_runs_file(tmp_path, make_job_source):
-    projects = ProjectRepository(tmp_path / "projects")
-    project = projects.create("Project")
-    output = tmp_path / "saved.out"
-    output.write_text("run")
-    assign(
-        projects, [SimpleNamespace(output_path=output, output_version=None)],
-        project.id,
-    )
-    run = _record("run", tmp_path, FileManifest(stdout=FileEntry(local_path=str(output))))
-    source, _store = _source(make_job_source, run, projects=projects)
-    imported = next(job for job in source.jobs() if job.imported_path is not None)
-    plan = source.referenced_file_deletion(imported.id)
-    assert plan.files == ()
-    assert plan.shared == (str(output),)
-    source.forget(imported.id)
-    assert output.exists()
-
-
-def test_file_changed_since_confirmation_cannot_be_deleted(tmp_path, make_job_source):
-    output = tmp_path / "important.out"
-    output.write_text("before")
-    first = _record("run", tmp_path, FileManifest(stdout=FileEntry(local_path=str(output))))
-    source, store = _source(make_job_source, first)
-    old_plan = source.referenced_file_deletion(first.id)
-    output.write_text("contents replaced after dialog opened")
-    with pytest.raises(RuntimeError, match="last-modified times"):
-        source.forget(
-            first.id, delete_files=True, expected_files=old_plan.files,
-            expected_file_snapshots=old_plan.snapshots,
-        )
-    assert output.read_text() == "contents replaced after dialog opened"
-    assert "run" in store.records
-
-
-
-def test_partial_selection_removes_only_checked_files(tmp_path, make_job_source):
-    one = tmp_path / "one.dos"
-    two = tmp_path / "two.pot"
-    for file in (one, two):
-        file.write_text(file.name)
-    run = _record(
-        "run", tmp_path,
-        FileManifest(outputs=(
-            FileEntry(local_path=str(one)), FileEntry(local_path=str(two)),
-        )),
-    )
+@pytest.mark.parametrize("directory", [False, True])
+def test_changed_file_or_directory_requires_new_confirmation(tmp_path, make_job_source, directory):
+    path = tmp_path / "output"
+    if directory:
+        path.mkdir()
+        (path / "original.tau").write_text("before")
+    else:
+        path.write_text("before")
+    run = _record("run", tmp_path, FileManifest(outputs=(
+        FileEntry(local_path=str(path), kind="directory" if directory else "file"),
+    )))
     source, store = _source(make_job_source, run)
     plan = source.referenced_file_deletion(run.id)
-    selected = (str(one),)
-    source.forget(
-        run.id,
-        delete_files=True,
-        expected_files=selected,
-        expected_file_snapshots=tuple(
-            snapshot for snapshot in plan.snapshots if snapshot.path in selected
-        ),
-    )
-    assert not one.exists()
-    assert two.exists()
-    assert "run" not in store.records
+    changed = path / "unexpected.tau" if directory else path
+    changed.write_text("contents replaced after dialog opened")
+    with pytest.raises(RuntimeError, match="last-modified times"):
+        source.forget(
+            run.id, delete_files=True,
+            expected_files=plan.directories if directory else plan.files,
+            expected_file_snapshots=plan.directory_snapshots if directory else plan.snapshots,
+        )
+    assert changed.read_text() == "contents replaced after dialog opened"
+    assert "run" in store.records
 
 
 def test_shared_file_requires_explicit_override_and_matching_references(tmp_path, make_job_source):
@@ -290,6 +248,9 @@ def test_shared_file_requires_explicit_override_and_matching_references(tmp_path
     assert plan.files == ()
     assert plan.shared == (str(shared),)
     assert plan.referrers(str(shared)) and "second" in plan.referrers(str(shared))[0]
+    with pytest.raises(ValueError, match="confirmed"):
+        source.forget(first.id, delete_files=True)
+    assert shared.exists()
 
     with pytest.raises(RuntimeError, match="explicit confirmation"):
         source.forget(
@@ -307,38 +268,6 @@ def test_shared_file_requires_explicit_override_and_matching_references(tmp_path
     assert not shared.exists()
     assert "first" not in store.records
     assert "second" in store.records
-
-
-def test_new_other_run_reference_after_preview_forces_review(tmp_path, make_job_source):
-    file = tmp_path / "output.dos"
-    file.write_text("original")
-    first = _record(
-        "first", tmp_path, FileManifest(stdout=FileEntry(local_path=str(file))),
-    )
-    source, store = _source(make_job_source, first)
-    plan = source.referenced_file_deletion(first.id)
-    store.records["another"] = _record(
-        "another", tmp_path,
-        FileManifest(inputs=(FileEntry(local_path=str(file)),)),
-    )
-    with pytest.raises(RuntimeError, match="Shared file references changed"):
-        source.forget(
-            first.id, delete_files=True, expected_files=plan.files,
-            expected_file_snapshots=plan.snapshots,
-            allow_shared_files=True,
-        )
-    assert file.exists() and "first" in store.records
-
-
-def test_symlink_cannot_be_selected_even_when_other_run_references_it(tmp_path):
-    target = tmp_path / "result.dos"
-    target.write_text("target")
-    link = tmp_path / "alias.dos"
-    link.symlink_to(target)
-    plan = plan_file_deletion((str(link),), other_references=(str(link),))
-    assert plan.selectable_files == ()
-    assert plan.unsafe == (str(link),)
-
 
 
 @pytest.mark.parametrize("other_host", ("cluster", "cluster-alias"))
@@ -472,7 +401,18 @@ def test_declared_local_directory_is_deleted_recursively(tmp_path, make_job_sour
         "run", tmp_path,
         FileManifest(outputs=(FileEntry(local_path=str(taudir), kind="directory"),)),
     )
-    source, store = _source(make_job_source, run)
+    other = _record("second", tmp_path, FileManifest(inputs=(FileEntry(local_path=str(taudir / "nested" / "Fe.tau")),)))
+    source, store = _source(make_job_source, run, other)
+    shared = source.referenced_file_deletion("run")
+    assert shared.directories == ()
+    assert shared.shared_directories == (str(taudir),)
+    assert "second" in shared.referrers(str(taudir))[0]
+    with pytest.raises(RuntimeError, match="explicit confirmation"):
+        source.forget("run", delete_files=True, expected_files=(str(taudir),),
+                      expected_file_snapshots=shared.shared_directory_snapshots,
+                      expected_shared_files=(str(taudir),))
+    assert taudir.exists() and "run" in store.records
+    source.forget("second")
     plan = source.referenced_file_deletion("run")
     assert plan.directories == (str(taudir),)
     assert len(plan.directory_snapshots[0].contents) == 3
@@ -482,55 +422,6 @@ def test_declared_local_directory_is_deleted_recursively(tmp_path, make_job_sour
     )
     assert not taudir.exists() and outside.exists()
     assert "run" not in store.records
-
-
-def test_declared_directory_becomes_shared_when_other_run_uses_descendant(tmp_path, make_job_source):
-    taudir = tmp_path / "tau"
-    taudir.mkdir()
-    used = taudir / "used.tau"
-    used.write_text("in use")
-    first = _record(
-        "first", tmp_path,
-        FileManifest(outputs=(FileEntry(local_path=str(taudir), kind="directory"),)),
-    )
-    other = _record(
-        "second", tmp_path,
-        FileManifest(inputs=(FileEntry(local_path=str(used)),)),
-    )
-    source, store = _source(make_job_source, first, other)
-    plan = source.referenced_file_deletion("first")
-    assert plan.directories == ()
-    assert plan.shared_directories == (str(taudir),)
-    assert "second" in plan.referrers(str(taudir))[0]
-    with pytest.raises(RuntimeError, match="explicit confirmation"):
-        source.forget(
-            "first", delete_files=True,
-            expected_files=(str(taudir),),
-            expected_file_snapshots=plan.shared_directory_snapshots,
-            expected_shared_files=(str(taudir),),
-        )
-    assert taudir.exists() and "first" in store.records
-
-
-def test_directory_changed_after_confirmation_is_not_deleted(tmp_path, make_job_source):
-    taudir = tmp_path / "tau"
-    taudir.mkdir()
-    (taudir / "original.tau").write_text("before")
-    run = _record(
-        "run", tmp_path,
-        FileManifest(outputs=(FileEntry(local_path=str(taudir), kind="directory"),)),
-    )
-    source, store = _source(make_job_source, run)
-    plan = source.referenced_file_deletion("run")
-    (taudir / "unexpected.tau").write_text("new file")
-    with pytest.raises(RuntimeError, match="last-modified times"):
-        source.forget(
-            "run", delete_files=True,
-            expected_files=plan.directories,
-            expected_file_snapshots=plan.directory_snapshots,
-        )
-    assert (taudir / "unexpected.tau").exists()
-    assert "run" in store.records
 
 
 def test_remote_directory_review_and_recursive_delete_identity(tmp_path, make_job_source):

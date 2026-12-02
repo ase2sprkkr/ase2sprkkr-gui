@@ -1,10 +1,8 @@
 """The browser preloads project results without changing the live workspace."""
 from __future__ import annotations
 
-import os
 from threading import Event, get_ident
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt
 from ase2sprkkr_gui.gui.misc.modal_task import _ModalTaskDialog
@@ -76,7 +74,7 @@ def _spin_until(app, predicate, timeout=5):
 
 
 def test_preloading_stays_off_gui_thread_and_never_adopts(monkeypatch):
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
     source = _Source()
     adopted = []
     controller = PersistentJobsController(source, result_adopter=lambda *args: adopted.append(args))
@@ -109,18 +107,32 @@ def test_preloading_stays_off_gui_thread_and_never_adopts(monkeypatch):
     view.tree.setCurrentItem(first)
     _spin_until(app, lambda: shown and shown[-1] == {"name": "first"})
     assert [name for name, _thread in source.calls].count("first") == 1
+    from dataclasses import replace
+    source.metadata["first"] = replace(source.metadata["first"], updated_at="2026-11-13T10:30:00+00:00")
+    source.metadata["second"] = replace(source.metadata["second"], updated_at="2026-11-13T10:30:00+00:00")
+    for job_id in ("first", "second"):
+        controller._source_changed(job_id)
+    app.processEvents()
+    assert view.selected_persistent_ref == "first"
+    assert shown[-1] == {"name": "first"}
+    assert [name for name, _thread in source.calls].count("first") == 1
     view.close()
     controller._executor.shutdown(wait=True, cancel_futures=True)
 
 
-def test_background_errors_are_not_cached_and_manual_loading_can_retry(monkeypatch):
-    app = QApplication.instance() or QApplication([])
+@pytest.mark.parametrize("retry", ["manual", "revision"])
+def test_preload_error_retries_only_on_explicit_request_or_result_change(monkeypatch, retry):
+    from dataclasses import replace
+
+    app = QApplication.instance()
     source = _Source()
     source.release.set()
     attempts = []
 
     def flaky(job_id):
         attempts.append(job_id)
+        if retry == "revision":
+            raise EOFError("Unexpected end of output")
         if len(attempts) == 1:
             raise ValueError("invalid output")
         return {"ok": job_id}
@@ -131,107 +143,35 @@ def test_background_errors_are_not_cached_and_manual_loading_can_retry(monkeypat
     controller.bind_view(view)
     controller.preload_results(("first",))
     _spin_until(app, lambda: "Result unavailable:" in view.result_widget._empty_label.text())
-    monkeypatch.setattr(
-        "ase2sprkkr_gui.gui.controllers.persistent_jobs.run_modal_task",
-        lambda _view, operation, **kwargs: (
-            kwargs["on_success"](operation())
-            if "on_success" in kwargs else operation()
-        ),
-    )
-    published = []
-    monkeypatch.setattr(controller, "_publish_result", lambda *args, **kw: published.append((args, kw)))
-    controller._load_result_requested(view, "first")
-    assert published and published[0][0] == ("first", {"ok": "first"})
-    view.close()
-    controller._executor.shutdown(wait=True, cancel_futures=True)
-
-
-def test_refresh_reparses_files_without_adopting_but_load_opens_cached_result(monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    source = _Source()
-    source.release.set()
-    adopted = []
-    parsed = []
-    source.load_result = lambda job_id: parsed.append(job_id) or {"name": job_id}
-    controller = PersistentJobsController(
-        source, result_adopter=lambda *args: adopted.append(args)
-    )
-    view = PersistentJobsWidget(lambda *_: None, auto_load_results=True)
-    controller.bind_view(view)
-    shown = []
-    monkeypatch.setattr(view.result_widget, "set_result", shown.append)
-    monkeypatch.setattr(
-        "ase2sprkkr_gui.gui.controllers.persistent_jobs.run_modal_task",
-        lambda _view, operation, **kwargs: (
-            kwargs["on_success"](operation())
-            if "on_success" in kwargs else operation()
-        ),
-    )
-    opened = []
-    controller.resultOpened.connect(opened.append)
-
-    controller._refresh_result_requested(view, "first")
-    assert parsed == ["first"]
-    assert {"name": "first"} in shown
-    assert not adopted and not opened
-    controller._load_result_requested(view, "first")
-    assert parsed == ["first"]  # Load uses already-parsed result.
-    assert adopted == [("first", {"name": "first"}, True)]
-    assert opened == ["first"]
-
-    # Refresh rereads after a previous result has been cached.
-    controller._refresh_result_requested(view, "first")
-    assert parsed == ["first", "first"]
-    assert adopted == [("first", {"name": "first"}, True)]
-    assert opened == ["first"]
-    controller._load_result_requested(view, "first")
-    assert parsed == ["first", "first"]  # Load uses the refreshed cache.
-    view.close()
-    controller._executor.shutdown(wait=True, cancel_futures=True)
-
-
-def test_failed_result_parse_is_not_requeued_by_project_reprojection():
-    from dataclasses import replace
-
-    app = QApplication.instance() or QApplication([])
-    source = _Source()
-    source.release.set()
-    attempts = []
-
-    def fail_parse(job_id):
-        attempts.append(job_id)
-        raise EOFError("Unexpected end of output")
-
-    source.load_result = fail_parse
-    controller = PersistentJobsController(source)
-    view = PersistentJobsWidget(lambda *_: None, auto_load_results=True)
-    controller.bind_view(view)
-    controller.preload_results(("first",))
-    _spin_until(app, lambda: "Result unavailable:" in view.result_widget._empty_label.text())
-    assert attempts.count("first") == 1
-
-    # Project projection and status timestamps do not change a captured result.
-    source.metadata["first"] = replace(
-        source.metadata["first"], updated_at="2026-11-13T10:30:00+00:00"
-    )
+    source.metadata["first"] = replace(source.metadata["first"], updated_at="2026-11-13T10:30:00+00:00")
     for _ in range(5):
         controller._source_changed("first")
         controller.preload_results(("first",))
         app.processEvents()
     assert attempts.count("first") == 1
-    assert "Unexpected end of output" in view.result_widget._empty_label.text()
-
-    # A result-relevant revision change permits one new attempt.
-    source.metadata["first"] = replace(source.metadata["first"], return_code=139)
-    controller._source_changed("first")
-    _spin_until(app, lambda: attempts.count("first") == 2)
+    if retry == "revision":
+        assert "Unexpected end of output" in view.result_widget._empty_label.text()
+        source.metadata["first"] = replace(source.metadata["first"], return_code=139)
+        controller._source_changed("first")
+        _spin_until(app, lambda: attempts.count("first") == 2)
+    else:
+        monkeypatch.setattr(
+            "ase2sprkkr_gui.gui.controllers.persistent_jobs.run_modal_task",
+            lambda _view, operation, **kwargs: (
+                kwargs["on_success"](operation()) if "on_success" in kwargs else operation()
+            ),
+        )
+        published = []
+        monkeypatch.setattr(controller, "_publish_result", lambda *args, **kw: published.append((args, kw)))
+        controller._load_result_requested(view, "first")
+        assert published and published[0][0] == ("first", {"ok": "first"})
     controller.unbind_view(view)
     view.close()
     controller._executor.shutdown(wait=True, cancel_futures=True)
 
 
 def test_unbinding_browser_stops_followup_preloads_and_displays():
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
     source = _Source()
     controller = PersistentJobsController(source)
     view = PersistentJobsWidget(lambda *_: None, auto_load_results=True)
@@ -257,11 +197,13 @@ def test_unbinding_browser_stops_followup_preloads_and_displays():
 
 
 def test_persistent_load_and_refresh_present_before_working_disappears(monkeypatch):
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
     source = _Source()
     source.release.set()
     events = []
     observations = []
+    adopted = []
+    opened = []
     view = PersistentJobsWidget(lambda *_: None, auto_load_results=False)
 
     def check(label):
@@ -275,11 +217,17 @@ def test_persistent_load_and_refresh_present_before_working_disappears(monkeypat
         ))
         events.append(label)
 
-    controller = PersistentJobsController(
-        source, result_adopter=lambda *_args: check("adopt"),
-    )
+    def adopt(*args):
+        adopted.append(args)
+        check("adopt")
+
+    def open_result(job_id):
+        opened.append(job_id)
+        check("opened")
+
+    controller = PersistentJobsController(source, result_adopter=adopt)
     controller.bind_view(view)
-    controller.resultOpened.connect(lambda _job_id: check("opened"))
+    controller.resultOpened.connect(open_result)
     original_set_result = view.set_result
 
     def set_result(job_id, result):
@@ -291,6 +239,8 @@ def test_persistent_load_and_refresh_present_before_working_disappears(monkeypat
     assert "adopt" in events and "opened" in events and "present" in events
     assert all(on_gui and visible for on_gui, visible in observations)
     assert source.calls[0][1] != get_ident()
+    assert adopted == [("first", {"name": "first"}, True)]
+    assert opened == ["first"]
 
     events.clear()
     observations.clear()
@@ -298,6 +248,23 @@ def test_persistent_load_and_refresh_present_before_working_disappears(monkeypat
     assert "present" in events
     assert "adopt" not in events
     assert all(on_gui and visible for on_gui, visible in observations)
-    assert [job for job, _thread in source.calls].count("first") == 2
+    assert adopted == [("first", {"name": "first"}, True)]
+    assert opened == ["first"]
+    assert [job for job, _thread in source.calls] == ["first", "first"]
+
+    # Loading a refreshed result does not parse it again.
+    controller._load_result_requested(view, "first")
+    assert [job for job, _thread in source.calls] == ["first", "first"]
+    assert adopted[-1] == ("first", {"name": "first"}, True)
+    assert opened == ["first", "first"]
+
+    # Refresh also works before any explicit load of a different result.
+    controller._refresh_result_requested(view, "second")
+    assert [job for job, _thread in source.calls] == ["first", "first", "second"]
+    assert len(adopted) == 2 and len(opened) == 2
+    controller._load_result_requested(view, "second")
+    assert [job for job, _thread in source.calls] == ["first", "first", "second"]
+    assert adopted[-1] == ("second", {"name": "second"}, True)
+    assert opened[-1] == "second"
     view.close()
     controller._executor.shutdown(wait=True, cancel_futures=True)

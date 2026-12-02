@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from ase import Atoms
 from ase2sprkkr import InputParameters
@@ -109,43 +107,6 @@ def test_file_based_submission_uses_geometry_from_validated_launch_files(tmp_pat
     assert launched == [True]
 
 
-def test_embedded_submission_keeps_both_input_versions(tmp_path, native_embedded_potentials):
-    from ase2sprkkr import InputParameters
-    from ase2sprkkr.sprkkr.input_sources import load_existing_potential_input
-    from kkrunner.backends.contracts import SubmissionNotStarted
-    from kkrunner.files import FileManifest
-
-    params = InputParameters.for_task("DOS")
-    params.CONTROL.CLUTYPE = "embedded"
-    params.CONTROL.POTFIL = "host.pot"
-    params.CONTROL.POTFIL_CLU = "cluster.pot"
-    source = load_existing_potential_input(params, tmp_path)
-    request = CalculationRequest(
-        source.potential.atoms, source.parameters, str(tmp_path), None, None,
-        potential=False, file_source=source,
-    )
-    execution = SprkkrExecution(request, _Cancellation())
-    execution._validate_file_input(FileManifest(input_versions=source.versions))
-    assert execution._file_backed_input.input_versions == source.versions
-    assert execution._file_backed_input.potential_version.path == tmp_path / "cluster.pot"
-    with pytest.raises(SubmissionNotStarted, match="does not match the launch input"):
-        execution._validate_file_input(FileManifest(input_versions=(source.versions[0],)))
-
-    # The source may remain unchanged locally while the remote staging target
-    # contains different bytes (for example under a CHANGED synchronization policy).
-    from kkrunner.files import FileVersion
-    different_staged_cluster = FileVersion(
-        source.versions[1].path, fingerprint=None, digest="0" * 64,
-    )
-    assert source.versions[1].is_current()
-    with pytest.raises(SubmissionNotStarted, match="does not match the launch input"):
-        execution._validate_file_input(
-            FileManifest(input_versions=(source.versions[0], different_staged_cluster)),
-        )
-
-
-
-
 def test_embedded_source_round_trips_through_backend_file_manifest(tmp_path, native_embedded_potentials):
     """Real calculator execution spec stages both potential files unchanged."""
     from dataclasses import replace
@@ -192,6 +153,15 @@ def test_embedded_source_round_trips_through_backend_file_manifest(tmp_path, nat
         execution = SprkkrExecution(request, _Cancellation())
         execution._validate_file_input(staged)
         assert execution._file_backed_input.input_versions == source.versions
+        assert execution._file_backed_input.potential_version.path == tmp_path / "cluster.pot"
+        from kkrunner.files import FileVersion
+        for invalid_versions in (
+            (source.versions[0],),
+            (source.versions[0], FileVersion(source.versions[1].path, fingerprint=None, digest="0" * 64)),
+        ):
+            with pytest.raises(SubmissionNotStarted, match="does not match the launch input"):
+                execution._validate_file_input(FileManifest(input_versions=invalid_versions))
+        assert source.versions[1].is_current()
 
         (tmp_path / "host.pot").write_text("overwritten after staging")
         with pytest.raises(SubmissionNotStarted, match="does not match the launch input"):
@@ -203,177 +173,82 @@ def test_embedded_source_round_trips_through_backend_file_manifest(tmp_path, nat
             runner.close()
 
 
-def test_execution_constructs_sprkkr_with_selected_profile(monkeypatch, tmp_path):
-    captured = {}
-
-    class Calculator:
-        def create_run(self, **_kwargs):
-            return Runner()
-
-    class Runner:
-        record = None
-        id = "run-1"
-
-        def submit(self):
-            pass
-
-        def wait(self):
-            return object()
-
-    def make_calculator(*, profile):
-        captured["profile"] = profile
-        return Calculator()
-
-    monkeypatch.setattr(execution_module, "SPRKKR", make_calculator)
-    monkeypatch.setattr(execution_module, "load_result", lambda *_args, **_kwargs: object())
-
-    SprkkrExecution(
-        _request(tmp_path),
-        _Cancellation(),
-        profile_name="cluster",
-    ).run()
-
-    assert captured == {"profile": "cluster"}
-
-
-def test_execution_retains_request_structure_without_copying(monkeypatch, tmp_path):
-    request = _request(tmp_path)
-
-    def forbid_copy():
-        raise AssertionError("Execution must use the authoritative structure as is")
-
-    monkeypatch.setattr(request.atoms, "copy", forbid_copy)
-    execution = SprkkrExecution(request, _Cancellation())
-    assert execution.request is request
-    captured = []
-
-    class Calculator:
-        def create_run(self, **kwargs):
-            captured.append(kwargs["atoms"])
-            return object()
-
-        def save_input(self, **kwargs):
-            captured.append(kwargs["atoms"])
-            return object()
-
-    calculator = Calculator()
-    monkeypatch.setattr(execution, "_calculator", lambda: calculator)
-    execution._create_runner(calculator)
-    execution.prepare_files()
-    assert all(atoms is request.atoms for atoms in captured)
-
-
-def test_execution_requests_persistent_backend_run(monkeypatch, tmp_path):
-    captured = {}
-
-    class Runner:
-        record = None
-        id = "run-1"
-
-        def submit(self):
-            pass
-
-        def wait(self):
-            return object()
-
-    class Calculator:
-        def create_run(self, **kwargs):
-            captured.update(kwargs)
-            return Runner()
-
-    execution = SprkkrExecution(_request(tmp_path, clear_cache=True), _Cancellation())
-    monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
-    monkeypatch.setattr(execution_module, "load_result", lambda *_args, **_kwargs: object())
-
-    execution.run()
-
-    assert captured["project"] is None
-    assert captured["print_output"] is False
-    assert captured["empty_spheres"] is False
-    assert captured["clear_cache"] is True
-
-
-def test_execution_binds_persistent_manager_to_launch_project(monkeypatch, tmp_path):
-    captured = {}
+@pytest.mark.parametrize("project_id", [None, "project-17", "standalone"])
+@pytest.mark.parametrize("clear_cache", [False, True])
+def test_execution_passes_profile_and_launch_context_to_backend(monkeypatch, tmp_path, project_id, clear_cache):
+    import warnings
+    from kkrunner import MemoryRunStore, RunManager
+    from kkrunner.runs import MpiNotFoundWarning
+    manager = RunManager(MemoryRunStore())
     bound_manager = object()
-    project_ids = []
+    project_ids, seen_warnings = [], []
+    captured = {}
+    backend_result, loaded_result = object(), object()
 
     class Manager:
-        def for_project(self, project_id):
-            project_ids.append(project_id)
+        def for_project(self, selected):
+            project_ids.append(selected)
             return bound_manager
 
-    manager = Manager()
-
     class Runner:
+        record = None
         id = "run-1"
-        record = SimpleNamespace(
-            execution=SimpleNamespace(
-                transport=SimpleNamespace(is_local=True, host=None)
-            )
-        )
 
         def submit(self):
-            pass
+            warnings.warn("No MPI launcher on remote host", MpiNotFoundWarning)
 
         def wait(self):
-            return object()
+            return backend_result
 
     class Calculator:
         def create_run(self, **kwargs):
             captured.update(kwargs)
             return Runner()
 
+    def make_calculator(*, profile):
+        assert profile == "cluster"
+        return Calculator()
+
+    def load_result(result, *, fallback_directory, persistent_ref):
+        assert result is backend_result
+        assert fallback_directory == str(tmp_path)
+        assert persistent_ref == ("run-1" if selected else None)
+        return loaded_result
+
+    monkeypatch.setattr(execution_module, "SPRKKR", make_calculator)
+    monkeypatch.setattr(execution_module, "load_result", load_result)
+    standalone = project_id == "standalone"
+    selected = None if standalone else project_id
+    request = _request(tmp_path, clear_cache=clear_cache, restart_scf=True)
+    monkeypatch.setattr(request.atoms, "copy", lambda: pytest.fail("Do not copy the authoritative structure"))
     execution = SprkkrExecution(
-        _request(tmp_path),
-        _Cancellation(),
-        execution_manager=manager,
-        project_id="project-17",
+        request, _Cancellation(),
+        profile_name="cluster",
+        execution_manager=None if standalone else Manager() if selected else manager,
+        project_id=selected,
+        warning=seen_warnings.append,
     )
-    monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
-    monkeypatch.setattr(execution_module, "load_result", lambda *_args, **_kwargs: object())
+    assert execution.run() is loaded_result
+    assert seen_warnings == ["No MPI launcher on remote host"]
+    assert captured["project"] is (None if standalone else bound_manager if selected else manager)
+    assert project_ids == ([selected] if selected else [])
+    assert captured["print_output"] is False
+    assert captured["empty_spheres"] is False
+    assert captured["clear_cache"] is clear_cache
+    assert captured["restart_scf"] is True
+    assert execution.request is request
+    assert captured["atoms"] is request.atoms
+    assert captured["input_parameters"] is request.input_parameters
 
-    execution.run()
 
-    assert captured["project"] is bound_manager
-    assert project_ids == ["project-17"]
-
-
-def test_cancel_before_registration_never_submits(monkeypatch, tmp_path):
-    cancellation = _Cancellation(requested=True)
+@pytest.mark.parametrize("before_registration", [True, False])
+def test_cancellation_before_or_during_submission_is_handled_once(monkeypatch, tmp_path, before_registration):
+    cancellation = _Cancellation(requested=before_registration)
     events = []
 
     class Runner:
         record = None
-        def cancel(self):
-            events.append("cancel")
 
-        def submit(self):  # pragma: no cover - contract forbids this
-            events.append("submit")
-
-    class Calculator:
-        def create_run(self, **_kwargs):
-            return Runner()
-
-    execution = SprkkrExecution(_request(tmp_path), cancellation)
-    monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
-
-    try:
-        execution.run()
-    except ExecutionCancelled:
-        pass
-    else:  # pragma: no cover - assertion helper
-        raise AssertionError("cancelled execution must not continue")
-
-    assert events == ["cancel"]
-
-
-def test_cancel_racing_with_submit_is_not_cancelled_twice(monkeypatch, tmp_path):
-    cancellation = _Cancellation()
-    events = []
-
-    class Runner:
-        record = None
         def submit(self):
             events.append("submit")
             cancellation.requested = True
@@ -391,50 +266,14 @@ def test_cancel_racing_with_submit_is_not_cancelled_twice(monkeypatch, tmp_path)
 
     execution = SprkkrExecution(_request(tmp_path), cancellation)
     monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
-
-    try:
+    with pytest.raises(ExecutionCancelled):
         execution.run()
-    except ExecutionCancelled:
-        pass
-    else:  # pragma: no cover - assertion helper
-        raise AssertionError("cancelled execution must not continue")
-
-    assert events == ["submit", "cancel", "wait"]
+    assert events == (["cancel"] if before_registration else ["submit", "cancel", "wait"])
 
 
-def test_persistent_reference_is_forwarded_to_result_loader(monkeypatch, tmp_path):
-    backend_result = object()
-    loaded_result = object()
-    calls = []
-
-    class Runner:
-        record = None
-        id = "persistent-run-42"
-
-        def submit(self):
-            pass
-
-        def wait(self):
-            return backend_result
-
-    class Calculator:
-        def create_run(self, **_kwargs):
-            return Runner()
-
-    def load_result(result, *, fallback_directory, persistent_ref):
-        calls.append((result, fallback_directory, persistent_ref))
-        return loaded_result
-
-    execution = SprkkrExecution(_request(tmp_path), _Cancellation())
-    monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
-    monkeypatch.setattr(execution_module, "load_result", load_result)
-
-    assert execution.run() is loaded_result
-    assert calls == [(backend_result, str(tmp_path), None)]
-
-
-def test_execution_notifies_persistent_job_id_after_submit_and_completion(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("broken_observer", [False, True])
+def test_execution_notifies_authoritative_records_even_if_observer_fails(
+    monkeypatch, tmp_path, broken_observer,
 ):
     changes = []
 
@@ -456,52 +295,21 @@ def test_execution_notifies_persistent_job_id_after_submit_and_completion(
         def create_run(self, **_kwargs):
             return Runner()
 
-    execution = SprkkrExecution(
-        _request(tmp_path),
-        _Cancellation(),
-        persistent_job_changed=changes.append,
-    )
-    monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
-    monkeypatch.setattr(execution_module, "load_result", lambda *_args, **_kwargs: object())
-
-    execution.run()
-
-    assert [record.state for record in changes] == [RunState.RUNNING, RunState.FINISHED]
-
-
-def test_persistent_job_observer_failure_does_not_fail_calculation(
-    monkeypatch, tmp_path
-):
-    from kkrunner import MemoryRunStore, RunManager, RunState
-    manager = RunManager(MemoryRunStore())
-
-    class Runner:
-        record = manager.new_record(directory=tmp_path)
-        id = record.id
-
-        def submit(self):
-            self.record = manager.transition(self.record, state=RunState.RUNNING)
-
-        def wait(self):
-            self.record = manager.transition(self.record, state=RunState.FINISHED)
-            return object()
-
-    class Calculator:
-        def create_run(self, **_kwargs):
-            return Runner()
-
-    def broken_observer(_job_id):
-        raise RuntimeError("observer failure")
+    def observer(record):
+        changes.append(record)
+        if broken_observer:
+            raise RuntimeError("observer failure")
 
     execution = SprkkrExecution(
-        _request(tmp_path),
-        _Cancellation(),
-        persistent_job_changed=broken_observer,
+        _request(tmp_path), _Cancellation(), persistent_job_changed=observer,
     )
     monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
     monkeypatch.setattr(execution_module, "load_result", lambda *_args, **_kwargs: object())
 
     assert execution.run() is not None
+
+    assert [record.state for record in changes] == [RunState.RUNNING, RunState.FINISHED]
+    assert all(record.store is manager.store for record in changes)
 
 
 def test_embedded_execution_uses_native_result_interpretation(
@@ -558,7 +366,9 @@ def test_prepare_only_uses_save_input_without_creating_a_runner(monkeypatch, tmp
         def create_run(self, **kwargs):
             raise AssertionError("Preparing files must not launch a runner")
 
-    execution = SprkkrExecution(_request(tmp_path, restart_scf=True), _Cancellation())
+    request = _request(tmp_path, restart_scf=True)
+    monkeypatch.setattr(request.atoms, "copy", lambda: pytest.fail("Do not copy the authoritative structure"))
+    execution = SprkkrExecution(request, _Cancellation())
     monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
     assert execution.prepare_files() == ("parameters", "input.inp", "host.pot", None)
     assert captured["directory"] == str(tmp_path)
@@ -567,6 +377,8 @@ def test_prepare_only_uses_save_input_without_creating_a_runner(monkeypatch, tmp
     assert captured["output_file"] is False
     assert captured["input_file"] == "%a_%T.inp"
     assert captured["potential_file"] == "%a.pot"
+    assert execution.request is request
+    assert captured["atoms"] is request.atoms
 
 
 @pytest.mark.parametrize("failure_point", ["none", "submit", "wait"])
@@ -640,45 +452,3 @@ def test_run_monitor_forwards_worker_submit_signal_on_gui_thread(tmp_path):
     window.close()
 
 
-@pytest.mark.parametrize("clear_cache", [False, True])
-def test_unassigned_gui_run_uses_session_manager(tmp_path, monkeypatch, clear_cache):
-    from kkrunner import MemoryRunStore, RunManager
-    manager = RunManager(MemoryRunStore())
-    captured = {}
-
-    class Runner:
-        record = None
-        id = "run-1"
-
-        def submit(self):
-            pass
-
-        def wait(self):
-            return object()
-
-    class Calculator:
-        def create_run(self, **kwargs):
-            captured.update(kwargs)
-            return Runner()
-
-    execution = SprkkrExecution(
-        _request(tmp_path, clear_cache=clear_cache), _Cancellation(),
-        execution_manager=manager,
-    )
-    monkeypatch.setattr(execution, "_calculator", lambda: Calculator())
-    monkeypatch.setattr(execution_module, "load_result", lambda *_args, **_kwargs: object())
-    execution.run()
-    assert captured["project"] is manager
-    assert captured["clear_cache"] is clear_cache
-
-
-def test_execution_notifies_with_authoritative_run_record(tmp_path):
-    from kkrunner import MemoryRunStore, RunManager
-    manager = RunManager(MemoryRunStore())
-    record = manager.transition(manager.new_record(directory=tmp_path), state="running")
-    changes = []
-    execution = SprkkrExecution(_request(tmp_path), _Cancellation(),
-                                persistent_job_changed=changes.append)
-    execution._notify_persistent_job_changed(SimpleNamespace(id=record.id, record=record))
-    assert changes == [record]
-    assert changes[0].store is manager.store
