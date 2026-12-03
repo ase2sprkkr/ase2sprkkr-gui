@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 
+import pytest
 from ase import Atoms
 from ase2sprkkr import InputParameters
 from PyQt6.QtWidgets import QApplication
 
-from ase2sprkkr_gui.gui.dialogs import guided_input as gui_input
 from ase2sprkkr_gui.gui.dialogs.guided_input import GuidedInputParametersDialog
 from ase2sprkkr_gui.gui.flows import input_parameters as input_flows
 
+from gui_test_support import assert_parameter_tooltips
 
 def _dialog(**kwargs):
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
     return app, GuidedInputParametersDialog(
         "scf", InputParameters.create("scf"), **kwargs
     )
@@ -22,7 +23,11 @@ def test_page_navigation_responds_to_mouse_and_keyboard():
     from PyQt6.QtCore import Qt
     from PyQt6.QtTest import QTest
 
-    app, dialog = _dialog()
+    app = QApplication.instance()
+    dialog = GuidedInputParametersDialog("scf", InputParameters.create("scf"),
+                                        atoms=Atoms("Fe", cell=(3, 3, 3), pbc=True))
+    assert dialog.structure_type_label.text() == "Structure type: Bulk (3D)"
+    assert_parameter_tooltips(dialog, ("SCF", "NITER"), "Maximal number of iterations of the SCF cycle")
     dialog.show()
     app.processEvents()
     rect = dialog.navigation.visualItemRect(dialog.navigation.item(1))
@@ -46,13 +51,21 @@ def test_page_navigation_responds_to_mouse_and_keyboard():
 def test_save_commits_current_draft_without_accepting_or_mutating_source(tmp_path, monkeypatch):
     from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
 
-    monkeypatch.setattr(gui_input, "validate_setup", lambda _params: None)
+    native_validate = InputParameters.validate
+    monkeypatch.setattr(InputParameters, "validate", lambda self, *args, **kwargs: [])
     _app, dialog = _dialog(
         calculation_unavailable_reason=lambda p: (
             "This input needs an existing converged potential"
             if p.SCF.NITER() != 314 else None
         ),
     )
+    assert dialog.structure_type_label is None
+    assert dialog._commit_pending()
+    assert not dialog.session.option(("SCF", "MIX")).is_set()
+    assert dialog.session.value(("SCF", "QIONSCL")) is None
+    assert not dialog.session.is_modified() and dialog.session.undo_stack.count() == 0
+    assert not dialog.editors_for(("CONTROL", "DATASET"))
+    assert not dialog.editors_for(("CONTROL", "ADSI"))
     source = dialog.session.working_parameters
     original = source.SCF.NITER()
     assert not dialog.calculate_button.isEnabled()
@@ -61,6 +74,21 @@ def test_save_commits_current_draft_without_accepting_or_mutating_source(tmp_pat
     assert dialog.session.set_value(("SCF", "NITER"), 314)
     assert dialog.calculate_button.isEnabled()
     assert "Run a calculation" in dialog.calculate_button.toolTip()
+    from ase2sprkkr.common.warnings import DataValidityError, DataValidityWarning
+    with monkeypatch.context() as patch:
+        patch.setattr(InputParameters, "validate", lambda self, *args, **kwargs:
+                      [DataValidityWarning("Advisory"), DataValidityError("Energy window must be corrected")])
+        dialog._update_calculation_availability()
+        assert not dialog.calculate_button.isEnabled()
+        assert "Energy window" in dialog.calculate_button.toolTip()
+        assert "Advisory" not in dialog.calculate_button.toolTip()
+        assert dialog.save_input_button.isEnabled()
+        def fail(*args, **kwargs):
+            raise RuntimeError("validation bug")
+        patch.setattr(InputParameters, "validate", fail)
+        with pytest.raises(RuntimeError, match="validation bug"):
+            dialog._update_calculation_availability()
+    monkeypatch.setattr(InputParameters, "validate", native_validate)
     history = RecentFiles(tmp_path / "recent.json")
     dialog.recent_files = history
     target = tmp_path / "saved.inp"
@@ -86,32 +114,23 @@ def test_save_input_uses_native_serializer_and_cancel_is_noop(monkeypatch, tmp_p
         lambda *_args, **_kwargs: (str(path), ""),
     )
     atoms = Atoms("Fe", cell=(3, 3, 3), pbc=(True, True, False))
-    assert input_flows.choose_and_save_input_parameters(
-        parameters, None, atoms=atoms, directory=directory,
-    )
+    assert input_flows.choose_and_save_input_parameters(parameters.copy(copy_values=True), None, atoms=atoms, directory=directory)
     saved = path.read_text()
     assert "POTFIL=input.pot" in saved
-    assert "NKTAB2D" in saved
-    assert "KKRMODE=TB" in saved
-    monkeypatch.setattr(
-        input_flows.QFileDialog, "getSaveFileName",
-        lambda *_args, **_kwargs: ("", ""),
-    )
-    assert not input_flows.choose_and_save_input_parameters(parameters, None)
-    assert path.read_text() == saved
+    assert "NKTAB2D" in saved and "KKRMODE=TB" in saved
+    with monkeypatch.context() as patch:
+        patch.setattr(input_flows.QFileDialog, "getSaveFileName", lambda *_args, **_kwargs: ("", ""))
+        assert not input_flows.choose_and_save_input_parameters(parameters, None)
+        assert path.read_text() == saved
 
+    from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
+    from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
+    from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceController
+    from ase2sprkkr_gui.gui.flows import files as workspace_files
 
-def test_calculate_invalid_input_is_disabled_without_disabling_save(monkeypatch):
-    from ase2sprkkr_gui.gui.input_parameters.validation import InputParametersValidationError
-
-    def fail(_parameters):
-        raise InputParametersValidationError("Energy window must be corrected")
-
-    monkeypatch.setattr(gui_input, "validate_setup", fail)
-    _app, dialog = _dialog()
-    assert not dialog.calculate_button.isEnabled()
-    assert "Energy window" in dialog.calculate_button.toolTip()
-    assert dialog.save_input_button.isEnabled()
-    dialog.close()
-
-
+    controller = WorkspaceController(WorkspaceState(input_parameters=parameters, directory=str(directory)))
+    recent = RecentFiles(tmp_path / "recent.json")
+    assert workspace_files.save_input_parameters(controller, recent, None)
+    assert not controller.has_unsaved_input_parameters
+    assert parameters.directory is None
+    assert InputParameters.from_file(path).CONTROL.POTFIL() == "input.pot"

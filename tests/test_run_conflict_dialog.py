@@ -2,31 +2,32 @@
 from __future__ import annotations
 
 import pytest
-
-from types import SimpleNamespace
+from dataclasses import replace
+from datetime import datetime, timezone
 
 
 from ase import Atoms
 from ase2sprkkr import InputParameters
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
-from kkrunner import RunManager, RunState, RunStore
+from PyQt6.QtWidgets import QDialog, QMessageBox
+from kkrunner import RunFileState, RunManager, RunState, RunStore
 from kkrunner.files import FileEntry, FileManifest
-from kkrunner.runs import DuplicateSubmissionError
+from kkrunner.runs import DuplicateSubmissionError, RunRecord
+from kkrunner.runs.conflicts import conflicting_files
 
 from ase2sprkkr_gui.gui.application.execution_cancellation import RunCancellation
 from ase2sprkkr_gui.gui.application.workspace_controller import CalculationRequest
 from ase2sprkkr_gui.gui.dialogs import run_calculation as calculation
 from ase2sprkkr_gui.gui.dialogs.run_conflict import SubmissionConflictDialog
 
+from gui_test_support import deferred_thread, shutdown_monitors
 
 def _conflict(tmp_path, *, count=1):
     manager = RunManager(RunStore(tmp_path / "history"))
-    files = FileManifest(stdout=FileEntry(str(tmp_path / "same.out")))
-    proposed = manager.new_record(directory=tmp_path, files=files)
-    active = []
+    files = FileManifest.from_declarations(output_file=tmp_path / "same.out")
+    proposed = RunRecord.new(directory=tmp_path, files=files)
     for index in range(count):
-        record = manager.new_record(
+        record = RunRecord.new(
             directory=tmp_path,
             files=files,
             project_id="old-project",
@@ -34,14 +35,14 @@ def _conflict(tmp_path, *, count=1):
                 "ase2sprkkr": {"dataset": f"Fe_SCF_{index}", "task": "SCF"}
             },
         )
-        active.append(manager.transition(record, state=RunState.RUNNING))
-    return manager, DuplicateSubmissionError(proposed, tuple(active))
+        manager.store.save(replace(record, state=RunState.RUNNING, file_state=RunFileState.WAITING))
+    return manager, DuplicateSubmissionError(proposed, manager.conflicts(proposed, all_details=True))
 
 
 def _request(tmp_path):
     return CalculationRequest(
         atoms=Atoms("Fe"), input_parameters=InputParameters.for_task("DOS"),
-        directory=str(tmp_path), structure_id=None, state_id=None,
+        directory=str(tmp_path), state_id=None,
     )
 
 
@@ -54,14 +55,7 @@ def _window(tmp_path, manager, conflict):
     window._conflict_dialog = dialog
     dialog.actionRequested.connect(window._on_conflict_action)
 
-    class ImmediateThread:
-        def __init__(self, *, target, **_kwargs):
-            self._target = target
-
-        def start(self):
-            self._target()
-
-    window._background_thread_factory = ImmediateThread
+    window._background_thread_factory = deferred_thread(lambda target: target())
     return window, dialog
 
 
@@ -71,95 +65,131 @@ def _select(dialog, index=0):
     )
 
 
-def test_conflict_list_has_job_ids_file_paths_and_disabled_calculate(tmp_path):
-    app = QApplication.instance() or QApplication([])
+@pytest.mark.parametrize("temporary", [True, False])
+def test_unstoppable_conflict_can_be_forcibly_forgotten(tmp_path, monkeypatch, temporary):
+    from contextlib import nullcontext
+
+    if temporary:
+        manager = RunManager(RunStore(tmp_path / "history"))
+        path = str(tmp_path / "same.out")
+        proposed = RunRecord.new(directory=tmp_path, files=FileManifest.from_declarations(output_file=path))
+        reservation = manager.file_mutation((FileEntry(path),))
+    else:
+        manager, conflict = _conflict(tmp_path)
+        proposed = conflict.record
+        path = manager.store._path(conflict.conflicts[0])
+        path.write_text("invalid history")
+        reservation = nullcontext()
+
+    with reservation:
+        conflict = DuplicateSubmissionError(proposed, manager.conflicts(proposed, all_details=True))
+        window, dialog = _window(tmp_path, manager, conflict)
+        if temporary:
+            item = dialog.details.topLevelItem(0)
+            assert item.text(0) == "Active file operation"
+            assert path in item.child(0).text(0)
+        assert not dialog.calculate_button.isEnabled()
+        _select(dialog)
+        assert not dialog.stop_button.isEnabled()
+        assert dialog.delete_button.isEnabled()
+        warnings = []
+        monkeypatch.setattr(QMessageBox, "warning",
+                            lambda *args: warnings.append(args) or QMessageBox.StandardButton.Yes)
+        dialog.delete_button.click()
+        if not temporary:
+            assert not path.exists()
+        assert dialog.calculate_button.isEnabled()
+        if temporary:
+            assert not manager.conflicts(proposed)
+            dialog.calculate_button.click()
+            assert dialog.result() == QDialog.DialogCode.Accepted
+            assert len(warnings) == 1
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_worker_routes_conflicts_and_execution_errors_to_distinct_signals(monkeypatch, tmp_path, conflicting):
     _manager, conflict = _conflict(tmp_path)
-    dialog = SubmissionConflictDialog(conflict)
+    error = RuntimeError("SCF failed after starting")
 
-    assert dialog.details.topLevelItemCount() == 1
-    item = dialog.details.topLevelItem(0)
-    assert "Fe_SCF_0" in item.text(0)
-    assert conflict.conflicts[0].id in item.toolTip(0)
-    assert item.childCount() >= 1
-    assert str(tmp_path / "same.out") in item.child(0).text(0)
-    assert "writes" in item.child(0).text(1)
-    assert not dialog.calculate_button.isEnabled()
-    assert not dialog.failed_button.isEnabled()
-    assert not dialog.delete_button.isEnabled()
-    assert dialog.cancel_button.isDefault()
-
-    requests = []
-    dialog.actionRequested.connect(lambda action, ids: requests.append((action, ids)))
-    _select(dialog)
-    assert dialog.failed_button.isEnabled()
-    assert dialog.delete_button.isEnabled()
-    dialog.stop_button.click()
-    assert requests == [("stop", (conflict.conflicts[0].key,))]
-    assert not dialog.calculate_button.isEnabled()
-    assert app is QApplication.instance()
-
-
-def test_worker_routes_duplicate_submission_to_conflict_not_error(monkeypatch, tmp_path):
-    _manager, conflict = _conflict(tmp_path)
-
-    class FakeExecution:
+    class Execution:
         def __init__(self, *_args, **_kwargs):
             pass
 
         def run(self):
-            raise conflict
+            raise conflict if conflicting else error
 
-    monkeypatch.setattr(calculation, "SprkkrExecution", FakeExecution)
+    monkeypatch.setattr(calculation, "SprkkrExecution", Execution)
     worker = calculation._SprkkrRunWorker(object(), RunCancellation())
-    seen, errors, ended = [], [], []
+    seen, errors, ended, rejected = [], [], [], []
     worker.conflict.connect(seen.append)
     worker.error.connect(errors.append)
     worker.cancelled.connect(lambda: ended.append(True))
+    worker.submissionRejected.connect(rejected.append)
     worker.run()
 
-    assert seen == [conflict]
-    assert errors == []
-    assert ended == [True]
+    assert seen == ([conflict] if conflicting else [])
+    assert errors == ([] if conflicting else [str(error)])
+    assert ended == ([True] if conflicting else [])
+    assert not rejected
 
 
-@pytest.mark.parametrize("delete", [False, True])
-def test_resolving_selected_job_preserves_other_conflicts(monkeypatch, tmp_path, delete):
-    app = QApplication.instance() or QApplication([])
-    manager, conflict = _conflict(tmp_path, count=2)
+@pytest.mark.parametrize("store_kind", ["disk", "memory", "same-id"])
+def test_refresh_and_delete_only_selected_conflicts(monkeypatch, tmp_path, store_kind):
+    from kkrunner import MemoryRunStore
+
+    manager, conflict = _conflict(tmp_path)
     window, dialog = _window(tmp_path, manager, conflict)
-    first, second = (r.id for r in conflict.conflicts)
-    _select(dialog, 0)
+    original = conflict.conflicts[0]
+    assert dialog.details.topLevelItemCount() == 1
+    item = dialog.details.topLevelItem(0)
+    assert "Fe_SCF_0" in item.text(0)
+    assert original.id in item.toolTip(0)
+    assert str(tmp_path / "same.out") in item.child(0).text(0)
+    assert "writes" in item.child(0).text(1)
+    assert not dialog.calculate_button.isEnabled() and not dialog.delete_button.isEnabled()
+    assert dialog.cancel_button.isDefault()
+
+    if store_kind == "disk":
+        store = manager.store
+    else:
+        memory = RunManager(MemoryRunStore(), conflict_stores=(manager.store,))
+        store = memory.store
+        manager.conflict_stores = (store,)
+    added = store.save(replace(RunRecord.new(
+        directory=tmp_path, files=original.files,
+        run_id=original.id if store_kind == "same-id" else None,
+        metadata={"ase2sprkkr": {"dataset": "Other", "task": "SCF"}},
+    ), state=RunState.RUNNING, file_state=RunFileState.WAITING))
+    dialog.refresh_button.click()
+    records = dialog._conflict.conflicts
+    assert len(records) == 2
+    assert any(r.store is manager.store and r.id == original.id for r in records)
+    index = next(i for i, r in enumerate(records) if r.store is store and r.id == added.id)
+    assert not dialog.calculate_button.isEnabled() and not window._background_operations
+    _select(dialog, index)
+    assert dialog.delete_button.isEnabled()
     monkeypatch.setattr(QMessageBox, "warning", lambda *_args: QMessageBox.StandardButton.Cancel)
-    dialog.failed_button.click()
     dialog.delete_button.click()
-    assert manager.store.get(first).state == RunState.RUNNING
+    assert store.get(added.id).state == RunState.RUNNING
     assert len(dialog._conflict.conflicts) == 2
     monkeypatch.setattr(QMessageBox, "warning", lambda *_args: QMessageBox.StandardButton.Yes)
-    if delete:
-        dialog.delete_button.click()
-        with pytest.raises(FileNotFoundError):
-            manager.store.get(first)
-    else:
-        dialog.failed_button.click()
-        failed = manager.store.get(first)
-        assert failed.state == RunState.FAILED
-        assert "Manually marked failed" in failed.message
-        assert failed.return_code is None
+    dialog.delete_button.click()
 
-    assert manager.store.get(second).state == RunState.RUNNING
+    with pytest.raises(FileNotFoundError):
+        store.get(added.id)
+    assert manager.store.get(original.id).state == RunState.RUNNING
     assert dialog.details.topLevelItemCount() == 1
     assert not dialog.calculate_button.isEnabled()
     assert dialog.result() == QDialog.DialogCode.Rejected
-    assert not window._background_operations
+
     _select(dialog)
-    dialog.failed_button.click()
+    dialog.delete_button.click()
     assert not dialog._conflict.conflicts
     assert dialog.calculate_button.isEnabled()
     assert dialog.result() == QDialog.DialogCode.Rejected
-    assert app is QApplication.instance()
 
 
-@pytest.mark.parametrize("outcome", ["failed", "pending", "confirmed"])
+@pytest.mark.parametrize("outcome", ["failed", "confirmed", "pending"])
 def test_backend_stop_only_enables_calculation_when_confirmed(monkeypatch, tmp_path, outcome):
     manager, conflict = _conflict(tmp_path)
     _window_obj, dialog = _window(tmp_path, manager, conflict)
@@ -170,18 +200,24 @@ def test_backend_stop_only_enables_calculation_when_confirmed(monkeypatch, tmp_p
         if outcome == "failed":
             raise NotImplementedError("No verified PID")
         if outcome == "confirmed":
-            return manager.transition(record, state=RunState.CANCELLED)
+            now = datetime.now(timezone.utc).isoformat()
+            return manager.store._update(record, lambda current: replace(
+                current, state=RunState.CANCELLED, file_state=RunFileState.DONE,
+                updated_at=now, finished_at=now,
+            ))
         return manager.store.get(record.id)
 
     monkeypatch.setattr(manager, "cancel", cancel)
+    requests = []
+    dialog.actionRequested.connect(requests.append)
     _select(dialog)
     dialog.stop_button.click()
+    assert requests == [("stop", (original,))]
 
     assert dialog.result() == QDialog.DialogCode.Rejected
     if outcome == "confirmed":
         assert manager.store.get(original.id).state == RunState.CANCELLED
         assert dialog.calculate_button.isEnabled()
-        assert not dialog._manual_override
         dialog.calculate_button.click()
         assert dialog.result() == QDialog.DialogCode.Accepted
     else:
@@ -190,182 +226,7 @@ def test_backend_stop_only_enables_calculation_when_confirmed(monkeypatch, tmp_p
         assert not dialog.calculate_button.isEnabled()
         if outcome == "failed":
             assert "No verified PID" in dialog.details.topLevelItem(0).child(0).text(1)
-            assert dialog.failed_button.isEnabled()
             assert dialog.delete_button.isEnabled()
-
-
-def test_manual_clear_requires_second_confirmation_before_calculate(
-    monkeypatch, tmp_path
-):
-    app = QApplication.instance() or QApplication([])
-    _manager, conflict = _conflict(tmp_path)
-    dialog = SubmissionConflictDialog(conflict)
-    dialog.set_conflicts(DuplicateSubmissionError(conflict.record, ()),
-                         manually_changed=True)
-    responses = [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes]
-    warnings = []
-
-    def warn(_parent, _title, message, *_args):
-        warnings.append(message)
-        return responses.pop(0)
-
-    monkeypatch.setattr(QMessageBox, "warning", warn)
-    assert dialog.calculate_button.isEnabled()
-    dialog.calculate_button.click()
-    assert dialog.result() == QDialog.DialogCode.Rejected
-    dialog.calculate_button.click()
-    assert dialog.result() == QDialog.DialogCode.Accepted
-    assert all("still" in warning and "processes" in warning for warning in warnings)
-    assert app is QApplication.instance()
-
-
-def test_refresh_rechecks_new_conflicts_not_only_initial_ids(tmp_path):
-    app = QApplication.instance() or QApplication([])
-    manager, conflict = _conflict(tmp_path)
-    window, dialog = _window(tmp_path, manager, conflict)
-    first = conflict.conflicts[0]
-    # A separate process reserves the same files after opening the dialog.
-    second = manager.new_record(
-        directory=tmp_path, files=first.files,
-        metadata={"ase2sprkkr": {"dataset": "Other", "task": "SCF"}},
-    )
-    second = manager.transition(second, state=RunState.RUNNING)
-    dialog.refresh_button.click()
-    ids = {record.id for record in dialog._conflict.conflicts}
-
-    assert ids == {first.id, second.id}
-    assert not dialog.calculate_button.isEnabled()
-    assert not window._background_operations
-    assert app is QApplication.instance()
-
-
-@pytest.mark.parametrize("decision", ["cancel", "calculate", "shutdown"])
-def test_conflict_dialog_returns_to_setup_or_retries_only_on_explicit_action(monkeypatch, tmp_path, decision):
-    _manager, conflict = _conflict(tmp_path)
-    window = calculation.SprkkrRunWindow(_request(tmp_path))
-    actions = []
-    monkeypatch.setattr(window, "_return_to_setup", lambda: actions.append("setup"))
-    monkeypatch.setattr(window, "_retry_after_conflict", lambda: actions.append("retry"))
-
-    def resolve(dialog):
-        assert not dialog.calculate_button.isEnabled()
-        if decision == "calculate":
-            dialog.set_conflicts(DuplicateSubmissionError(conflict.record, ()))
-            dialog.calculate_button.click()
-        elif decision == "cancel":
-            dialog.cancel_button.click()
-        else:
-            assert not window.shutdown_blocked
-            assert window.request_shutdown() == ()
-            assert dialog.result() == QDialog.DialogCode.Rejected
-        return dialog.result()
-
-    monkeypatch.setattr(SubmissionConflictDialog, "exec", resolve)
-    window._on_conflict(conflict)
-    assert actions == {"cancel": ["setup"], "calculate": ["retry"], "shutdown": []}[decision]
-    window.close()
-
-
-def test_same_id_conflicts_select_independently(tmp_path, monkeypatch):
-    from kkrunner import MemoryRunStore
-    app = QApplication.instance() or QApplication([])
-    disk, original = _conflict(tmp_path)
-    old = original.conflicts[0]
-    memory = RunManager(MemoryRunStore(), conflict_stores=(disk.store,))
-    disk.conflict_stores = (memory.store,)
-    other = memory.transition(memory.new_record(directory=tmp_path, files=old.files, run_id=old.id),
-                              state=RunState.RUNNING)
-    window, dialog = _window(tmp_path, disk, DuplicateSubmissionError(original.record, (old, other)))
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: QMessageBox.StandardButton.Yes)
-    _select(dialog, 1)
-    dialog.failed_button.click()
-    assert disk.store.get(old.id).state == RunState.RUNNING
-    assert memory.store.get(other.id).state == RunState.FAILED
-    assert dialog.details.topLevelItemCount() == 1
-    assert app is QApplication.instance()
-
-
-def test_submission_thread_end_cannot_destroy_open_conflict_dialog(monkeypatch, tmp_path):
-    app = QApplication.instance() or QApplication([])
-    _manager, conflict = _conflict(tmp_path)
-    window = calculation.SprkkrRunWindow(_request(tmp_path))
-    window.show()
-    window._close_requested = True
-    restarted = []
-    monkeypatch.setattr(window, "_retry_after_conflict", lambda: restarted.append(True))
-
-    def resolve(dialog):
-        # The old submission thread can finish while the conflict dialog is
-        # nested in its modal event loop, even if a close was already latched.
-        window._thread_finished()
-        assert window.isVisible()
-        assert not window.close()
-        assert not window.shutdown_blocked
-        dialog.set_busy(True)
-        window._on_conflict_action_finished(("refresh", conflict, {}, False), None)
-        assert dialog.cancel_button.isEnabled()
-        dialog.reject()
-        return dialog.result()
-
-    monkeypatch.setattr(SubmissionConflictDialog, "exec", resolve)
-    window._on_conflict(conflict)
-
-    assert not restarted
-    assert not window.isVisible()
-    assert not window.shutdown_blocked
-    assert app is QApplication.instance()
-
-
-def test_shutdown_waits_for_current_conflict_action_and_closes_dialog(monkeypatch, tmp_path):
-    from PyQt6.QtCore import QTimer
-    from PyQt6.QtWidgets import QWidget
-    from ase2sprkkr_gui.main import GuiApplication
-
-    app = QApplication.instance() or QApplication([])
-    manager, conflict = _conflict(tmp_path)
-    parent = QWidget()
-    window = calculation.SprkkrRunWindow(_request(tmp_path))
-    window._execution_manager = manager
-    calls = []
-
-    class DeferredThread:
-        def __init__(self, *, target, **_kwargs):
-            self.target = target
-
-        def start(self):
-            QTimer.singleShot(0, self.target)
-
-    window._background_thread_factory = DeferredThread
-    monkeypatch.setattr(window, "_return_to_setup", lambda: calls.append("setup"))
-    monkeypatch.setattr(window, "_retry_after_conflict", lambda: calls.append("retry"))
-    original_refresh = manager.refresh
-
-    def refresh(records):
-        calls.append("refresh")
-        return original_refresh(records)
-
-    monkeypatch.setattr(manager, "refresh", refresh)
-    gui = SimpleNamespace(
-        persistent_jobs_controller=SimpleNamespace(monitor_windows=lambda: (window,)),
-        _workflow_window=parent,
-    )
-
-    def resolve(dialog):
-        dialog.refresh_button.click()
-        assert window._background_operations
-        assert calls == []
-        assert GuiApplication._stop_run_monitors_for_exit(gui)
-        assert calls == ["refresh"]
-        assert dialog.result() == QDialog.DialogCode.Rejected
-        assert not window._background_operations
-        return dialog.result()
-
-    monkeypatch.setattr(SubmissionConflictDialog, "exec", resolve)
-    window._on_conflict(conflict)
-    assert calls == ["refresh"]
-    window.close()
-    parent.close()
-    assert app is QApplication.instance()
 
 
 @pytest.mark.parametrize("backend_error", [False, True])
@@ -381,7 +242,7 @@ def test_conflict_recheck_failure_releases_dialog_and_prevents_calculate(monkeyp
         raise RuntimeError("unexpected worker failure")
 
     if backend_error:
-        monkeypatch.setattr(manager.store, "runs", fail)
+        monkeypatch.setattr(manager.store, "active_records", fail)
     else:
         monkeypatch.setattr(window, "_resolve_conflict_action", fail)
     dialog.refresh_button.click()
@@ -392,5 +253,117 @@ def test_conflict_recheck_failure_releases_dialog_and_prevents_calculate(monkeyp
     assert window.request_shutdown() == ()
     window._conflict_dialog = None
     window.close()
+
+
+@pytest.mark.parametrize("decision", ["cancel", "calculate", "shutdown", "thread-ended"])
+def test_conflict_dialog_returns_to_setup_or_retries_only_on_explicit_action(monkeypatch, tmp_path, decision):
+    _manager, conflict = _conflict(tmp_path)
+    window = calculation.SprkkrRunWindow(_request(tmp_path))
+    actions = []
+    if decision == "thread-ended":
+        window.show()
+        window._close_requested = True
+    monkeypatch.setattr(window, "_return_to_setup", lambda: actions.append("setup"))
+    monkeypatch.setattr(window, "_retry_after_conflict", lambda: actions.append("retry"))
+
+    def resolve(dialog):
+        assert not dialog.calculate_button.isEnabled()
+        if decision == "calculate":
+            dialog.set_conflicts(DuplicateSubmissionError(conflict.record, ()))
+            dialog.calculate_button.click()
+        elif decision == "cancel":
+            dialog.cancel_button.click()
+        elif decision == "thread-ended":
+            window._thread_finished()
+            assert window.isVisible()
+            assert not window.close()
+            assert not window.shutdown_blocked
+            dialog.set_operation(("refresh", ()))
+            window._on_conflict_action_finished((conflict, {}), None)
+            assert dialog.cancel_button.isEnabled()
+            dialog.reject()
+        else:
+            assert not window.shutdown_blocked
+            assert window.request_shutdown() == ()
+            assert dialog.result() == QDialog.DialogCode.Rejected
+        return dialog.result()
+
+    monkeypatch.setattr(SubmissionConflictDialog, "exec", resolve)
+    window._on_conflict(conflict)
+    if decision == "thread-ended":
+        assert "retry" not in actions
+        assert not window.isVisible()
+        assert not window.shutdown_blocked
+    else:
+        assert actions == {"cancel": ["setup"], "calculate": ["retry"], "shutdown": []}[decision]
+        window.close()
+
+
+def test_shutdown_waits_for_current_conflict_action_and_closes_dialog(monkeypatch, tmp_path):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QWidget
+
+    manager, conflict = _conflict(tmp_path)
+    parent = QWidget()
+    window = calculation.SprkkrRunWindow(_request(tmp_path))
+    window._execution_manager = manager
+    calls = []
+
+    window._background_thread_factory = deferred_thread(lambda target: QTimer.singleShot(0, target))
+    monkeypatch.setattr(window, "_return_to_setup", lambda: calls.append("setup"))
+    monkeypatch.setattr(window, "_retry_after_conflict", lambda: calls.append("retry"))
+    original_refresh = manager.refresh
+
+    def refresh(records):
+        calls.append("refresh")
+        return original_refresh(records)
+
+    monkeypatch.setattr(manager, "refresh", refresh)
+
+    def resolve(dialog):
+        dialog.refresh_button.click()
+        assert window._background_operations
+        assert calls == []
+        assert shutdown_monitors([window], parent)
+        assert calls == ["refresh"]
+        assert dialog.result() == QDialog.DialogCode.Rejected
+        assert not window._background_operations
+        return dialog.result()
+
+    monkeypatch.setattr(SubmissionConflictDialog, "exec", resolve)
+    window._on_conflict(conflict)
+    assert calls == ["refresh"]
+    window.close()
+    parent.close()
+
+
+def test_force_forget_supersedes_pending_refresh(monkeypatch, tmp_path):
+    manager, conflict = _conflict(tmp_path)
+    window, dialog = _window(tmp_path, manager, conflict)
+    pending = []
+    original = window._resolve_conflict_action
+
+    class DeferredRefresh:
+        def __init__(self, *, target, name, **kwargs):
+            self.target, self.name = target, name
+
+        def start(self):
+            if "/refresh/" in self.name:
+                pending.append(self.target)
+            else:
+                self.target()
+
+    window._background_thread_factory = DeferredRefresh
+    monkeypatch.setattr(window, "_resolve_conflict_action",
+                        lambda action, *args: (conflict, {}) if action == "refresh" else original(action, *args))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: QMessageBox.StandardButton.Yes)
+    _select(dialog)
+    dialog.refresh_button.click()
+    assert pending and dialog.delete_button.isEnabled()
+    with manager.store.observation_lock(conflict.conflicts[0]):
+        dialog.delete_button.click()
+        assert dialog.calculate_button.isEnabled()
+    pending.pop()()
+    assert dialog.calculate_button.isEnabled() and not window._background_operations
 
 

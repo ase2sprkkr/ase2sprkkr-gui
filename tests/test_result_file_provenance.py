@@ -1,131 +1,83 @@
-from __future__ import annotations
+from dataclasses import replace
 
-import os
-from pathlib import Path
-from ase2sprkkr.outputs import TaskResult
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
+import pytest
 from ase import Atoms
-from PyQt6.QtWidgets import QApplication, QToolButton
+from ase2sprkkr.outputs import TaskResult
+from kkrunner import RunFileState, RunState
+from kkrunner.runs import RunRecord
+from kkrunner.targets import LocalTarget
+from kkrunner.files import FileEntry, FileManifest, FileVersion, OutputFiles
 
-from kkrunner.files import FileState
-from ase2sprkkr_gui.gui.application.result_presentation import (
-    present_result_record,
-    present_result_tree,
-)
+from ase2sprkkr_gui.gui.application.result_loading import LoadedResult, load_result
+from ase2sprkkr_gui.gui.application.result_presentation import present_result_record
 from ase2sprkkr_gui.gui.application.result_store import ResultStore
-from ase2sprkkr_gui.gui.widgets.result_actions import ResultActionsWidget
 
 
-def _add_result(store: ResultStore, path: Path, context: str):
-    if not store.structures:
-        structure_id, state_id = store.new_structure_state(
-            Atoms("Fe"), potential_path=None
-        )
-    else:
-        structure_id = store.structures[0].id
-        state_id = store.results[-1].input_state_id
-        assert state_id is not None
-
-    result = TaskResult(None, None, path.parent, task_name="DOS")
-    value = result.files.add_file("dos", str(path), "dos")
-    record = store.add_result(
-        result,
-        structure_id=structure_id,
-        input_state_id=state_id,
-        input_parameters=None,
-        directory=str(path.parent),
-    )
-    return record, value
-
-
-def _result_store(path: Path):
+@pytest.mark.parametrize("tracked,replacement", [(False, False), (False, True), (True, True)])
+def test_historical_file_presentation_never_substitutes_current_bytes(tmp_path, tracked, replacement):
+    path = tmp_path / ("curve.agr" if tracked else "Fe.dos")
+    output, potential = tmp_path / "run.out", tmp_path / "run.pot"
+    path.write_text("@type xy\n0 1\n&\n" if tracked else "historical")
+    output.write_text("original stdout")
+    potential.write_text("original potential")
     store = ResultStore()
-    record, value = _add_result(store, path, "old")
-    return store, record, value
+    state_id = None if tracked else store.new_structure_state(Atoms("Fe"), potential_path=None)[1]
 
+    def capture():
+        result = TaskResult(None, None, tmp_path, task_name="DOS", output_file=output if tracked else None)
+        value = result.files.add_file("curve" if tracked else "dos", str(path), "agr" if tracked else "dos")
+        paths = (output, path, potential) if tracked else (path,)
+        if tracked:
+            result.files.add_file("potential", str(potential))
+        manifest = FileManifest(outputs=OutputFiles(
+            declarations=None,
+            members=tuple(FileEntry(p, version=FileVersion.capture(p, strict=tracked)) for p in paths),
+            stdout_index=0 if tracked else None, captured_at="2026-11-22T00:00:00+00:00",
+        ))
+        if tracked:
+            run = RunRecord.new(directory=tmp_path, target=LocalTarget(), files=manifest,
+                                metadata={"ase2sprkkr": {"task": "DOS", "dataset": "Fe-DOS"}})
+            result.run_record = replace(run, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
+        else:
+            result.file_manifest = manifest
+        return result, value, manifest
 
-def test_result_store_remembers_file_version_after_overwrite(tmp_path):
-    path = tmp_path / "Fe.dos"
-    path.write_text("historical")
-    store, record, native = _result_store(path)
-    assert "open" in native.actions()
+    def adopt(loaded):
+        return store.add_result(loaded, input_state_id=state_id, input_parameters=None, directory=str(tmp_path))
 
-    result_file = record.result_files["dos"]
-    assert result_file.path == path.resolve()
-    assert result_file.state() is FileState.CURRENT
+    def present(record):
+        return present_result_record(store, record, current_structure_id=store.state_for_result(record).structure_id,
+                                     current_state_id=record.input_state_id)
 
-    path.write_text("new current contents")
-    assert result_file.state() is FileState.OVERWRITTEN
+    result, old_value, manifest = capture()
+    old_record = None if tracked else adopt(LoadedResult(result))
+    if replacement:
+        path.write_text("@type xy\n0 999\n&\n" if tracked else "new current contents")
+    else:
+        path.unlink()
+    if tracked:
+        potential.write_text("new potential")
+        loaded = load_result(result, fallback_directory=None)
+        assert loaded.atoms is None and isinstance(loaded.potential_error, OSError)
+        record = adopt(loaded)
+        assert record.files is result.run_record.files
+        assert record.output_version == manifest.outputs.stdout.version
+        assert result.files["potential"].recorded_version == manifest.outputs.members[2].version
+        assert old_value.recorded_version == manifest.outputs.members[1].version
+        return
 
-    path.unlink()
-    assert result_file.state() is FileState.MISSING
-    presentation = present_result_record(store, record, current_structure_id=record.structure_id,
-                                         current_state_id=record.input_state_id)
-    assert "no longer available" in presentation.file_warning.lower()
-    value, = presentation.values
-    assert value.value is native
-    assert value.actions == ("open_directory",)
-    assert value.name.endswith("⚠")
-    assert "no longer exists" in value.warning.lower()
+    if replacement:
+        new_result, new_value, _ = capture()
+        new, = present(adopt(LoadedResult(new_result))).values
+        assert new.value is new_value and new.warning is None and "open" in new.actions
 
-
-def test_historical_result_uses_known_current_result_with_clear_warning(tmp_path):
-    _application = QApplication.instance() or QApplication([])
-    path = tmp_path / "Fe.dos"
-    path.write_text("historical")
-    store, old_record, old_value = _result_store(path)
-    seen = []
-
-    widget = ResultActionsWidget(
-        lambda value, action: seen.append((value, action)),
-        show_values_without_actions=True,
-    )
-    widget.set_model(
-        present_result_tree(
-            store,
-            current_structure_id=old_record.structure_id,
-            current_state_id=old_record.input_state_id,
-            selected_result_id=old_record.id,
-        )
-    )
-    assert widget.selected_result_id == old_record.id
-    assert widget._result_file_warning.isHidden()
-
-    path.write_text("new current contents")
-    new_record, new_value = _add_result(store, path, "new")
-    assert new_record.result_files["dos"].state() is FileState.CURRENT
-    assert store.current_value_for_result_file(old_record.result_files["dos"]) is new_value
-    assert new_value is not old_value
-
-    widget.set_model(
-        present_result_tree(
-            store,
-            current_structure_id=old_record.structure_id,
-            current_state_id=old_record.input_state_id,
-            selected_result_id=old_record.id,
-        )
-    )
-    assert widget.selected_result_id == old_record.id
-
-    assert not widget._result_file_warning.isHidden()
-    warning = widget._result_file_warning.text().lower()
-    assert "historical result" in warning
-    assert "current contents" in warning
-    assert "not the original data" in warning
-
-    name = widget._grid.itemAtPosition(0, 0).widget()
-    assert "⚠" in name.text()
-    assert "overwritten" in name.toolTip().lower()
-
-    buttons = widget._grid.itemAtPosition(0, 1).widget()
-    action_button = buttons.findChild(QToolButton)
-    assert action_button is not None
-    assert "current contents" in action_button.toolTip().lower()
-    action_button.click()
-    assert len(seen) == 1
-    assert seen[0][0] is new_value
-    widget.close()
-
-
+    presentation = present(old_record)
+    old, = presentation.values
+    assert presentation.file_warning and "no longer available" in presentation.file_warning.lower()
+    assert old.value is old_value and old.name.endswith("⚠")
+    if replacement:
+        assert old.actions == ("open_unverified", "open_directory", "plot_unverified")
+        assert "overwritten" in old.warning and "separately" in old.warning
+    else:
+        assert old.actions == ("open_directory",)
+        assert "no longer exists" in old.warning.lower()

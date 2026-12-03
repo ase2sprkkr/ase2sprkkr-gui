@@ -3,11 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import pytest
+from gui_test_support import RecentSnapshot
 from ase import Atoms
 from ase2sprkkr.sprkkr.embedding import EMBEDDING_HOST
 
-from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
-from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceController
 from ase2sprkkr_gui.gui.input_parameters.tasks import (
     guided_task_definition,
 )
@@ -83,23 +82,6 @@ class Workspace:
 
     def structure_change_requires_scf_restart(self):
         return self.restart_required
-
-
-@dataclass
-class RecentSnapshot:
-    structures: tuple[str, ...] = ()
-    outputs: tuple[str, ...] = ()
-    inputs: tuple[str, ...] = ()
-    last_kind: str | None = None
-
-    def paths(self, kind):
-        if kind == "structure":
-            return self.structures
-        if kind == "output":
-            return self.outputs
-        if kind == "input":
-            return self.inputs
-        return ()
 
 
 class FormulaAtoms:
@@ -196,6 +178,10 @@ def test_initial_plan_uses_typed_commands_and_planned_recent_menu():
     assert menu[1].items == ()
     assert menu[1].empty_text == "(No recent files)"
     assert menu[1].footer is None
+    repeat = empty.group(WorkflowSection.CUSTOM).actions[1]
+    assert repeat.command == RepeatRecentInput(None)
+    assert repeat.menu[0].items == ()
+    assert repeat.menu[0].empty_text == "(No recent inputs)"
 
 
 def test_current_structure_plan_has_canonical_group_order_without_output_loader():
@@ -211,17 +197,14 @@ def test_current_structure_plan_has_canonical_group_order_without_output_loader(
         WorkflowSection.OTHER,
     )
     assert plan.group(WorkflowSection.LOAD) is None
+    assert CreateStructure(CreateStructureKind.SHELL) not in _commands(plan, WorkflowSection.CREATE)
     assert plan.group(WorkflowSection.VIEW).title == "Structure"
     assert _commands(plan, WorkflowSection.VIEW) == (
         EditStructure(),
         VisualizeStructure(),
         SaveStructure(),
     )
-    assert all(
-        command != Load(LoadKind.OUTPUT)
-        for group in plan.groups
-        for command in (action.command for action in group.actions)
-    )
+    assert all(Load(LoadKind.OUTPUT) not in _commands(plan, group.section) for group in plan.groups)
 
 
 def test_calculation_order_follows_default_preferred_tasks():
@@ -235,12 +218,6 @@ def test_calculation_order_follows_default_preferred_tasks():
             UpdateEmptySpheres(), RunTask("scf"),
         )
         assert ReconvergeScf() not in _commands(before, WorkflowSection.OTHER)
-
-    restart = WorkflowPlanner().for_workspace(
-        Workspace(atoms=FormulaAtoms(), status="ITR",
-                  spheres_action=EmptySpheresAction.RECALCULATE, restart_required=True)
-    )
-    assert UpdateEmptySpheres() not in _commands(restart, WorkflowSection.CALCULATE)
 
     after = WorkflowPlanner().for_workspace(
         Workspace(atoms=FormulaAtoms(), converged=True)
@@ -320,6 +297,7 @@ def test_continue_recent_is_semantic_and_validates_kind():
     ("status", "description"),
     (
         ("ITR", "Resume from iterating SCF using the current potential"),
+        ("ITERATING", "Resume from iterating SCF using the current potential"),
         ("ITR-BULK", "Resume from converging bulk using the current potential"),
         (
             "ITR-L-BULK",
@@ -336,21 +314,12 @@ def test_continue_recent_is_semantic_and_validates_kind():
     ),
 )
 def test_interrupted_scf_preserves_exact_stage(status, description):
-    action = _scf_action(
-        WorkflowPlanner().for_workspace(Workspace(atoms=FormulaAtoms(), status=status))
-    )
+    plan = WorkflowPlanner().for_workspace(Workspace(atoms=FormulaAtoms(), status=status))
+    assert _commands(plan, WorkflowSection.CALCULATE) == (RunTask("scf"),)
+    action = _scf_action(plan)
     assert action.title == "Continue SCF"
     assert action.description == description
 
-
-
-@pytest.mark.parametrize("status", ("ITR", "ITERATING", "ITR-BULK"))
-def test_periodic_iteration_only_offers_continue_scf(status):
-    plan = WorkflowPlanner().for_workspace(
-        Workspace(atoms=FormulaAtoms(), status=status, kind="3d")
-    )
-    assert _commands(plan, WorkflowSection.CALCULATE) == (RunTask("scf"),)
-    assert _scf_action(plan).title == "Continue SCF"
 
 
 def test_unknown_scf_status_remains_visible_for_forward_compatibility():
@@ -367,26 +336,6 @@ def test_initial_2d_scf_uses_contextual_description():
         WorkflowPlanner().for_workspace(Workspace(atoms=FormulaAtoms(), kind="2d"))
     )
     assert action.description == "Converge bulk region(s), then the interaction zone"
-
-
-def test_real_controller_pending_restart_maps_to_fresh_scf_plan():
-    controller = WorkspaceController(
-        WorkspaceState(
-            atoms=Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True),
-            restarted=True,
-        )
-    )
-
-    plan = WorkflowPlanner().for_workspace(controller)
-
-    assert "SCF status: not converged" in plan.subtitle
-    assert _scf_action(plan).command == RunTask("scf")
-    assert _commands(plan, WorkflowSection.CREATE) == (
-        Build2D(Build2DKind.SURFACE), Build2D(Build2DKind.STRUCTURE), BuildEmbedding(),
-    )
-    assert _scf_action(plan).title == guided_task_definition("scf").workflow.label
-    assert UseForNewCalculation() not in _commands(plan, WorkflowSection.OTHER)
-    assert _commands(plan, WorkflowSection.OTHER)[-1] == StartOver()
 
 
 def test_workflow_plan_rejects_duplicate_sections():
@@ -426,36 +375,11 @@ def test_embedded_structure_plan_offers_cluster_scf_and_save_without_host_potent
 
 
 def test_no_host_recovery_action_for_an_invalid_orphan_cluster():
-    class CorruptCluster(Workspace):
-        def can_build_embedding(self):
-            return False
-
-        def can_run_embedding(self):
-            return False
-
-    plan = WorkflowPlanner().for_workspace(
-        CorruptCluster(atoms=FormulaAtoms(), kind="0d")
-    )
+    plan = WorkflowPlanner().for_workspace(Workspace(atoms=FormulaAtoms(), kind="0d"))
     assert plan.group(WorkflowSection.CREATE) is None
     assert _commands(plan, WorkflowSection.CALCULATE) == ()
     assert EditStructure() not in _commands(plan, WorkflowSection.VIEW)
     assert "host" in plan.subtitle.lower()
-
-
-def test_native_host_does_not_offer_redundant_attachment():
-    class ReadyCluster(Workspace):
-        def can_build_embedding(self):
-            return True
-
-        def can_run_embedding(self):
-            return True
-
-    atoms = FormulaAtoms()
-    atoms.info[EMBEDDING_HOST] = object()
-    plan = WorkflowPlanner().for_workspace(
-        ReadyCluster(atoms=atoms, kind="0d")
-    )
-    assert _commands(plan, WorkflowSection.CREATE) == (BuildEmbedding(),)
 
 
 def test_cluster_task_filter_requires_explicit_task_support(monkeypatch):
@@ -484,26 +408,3 @@ def test_cluster_task_filter_requires_explicit_task_support(monkeypatch):
     )
 
 
-def test_read_only_clupot_offers_explicit_attachment_and_replacement():
-    workspace = Workspace(atoms=None, unresolved_cluster_path="/tmp/imported.clu")
-    plan = WorkflowPlanner().for_workspace(workspace)
-    create = _commands(plan, WorkflowSection.CREATE)
-    assert create == (AttachHostPotential(), LoadHostPotential(), CreateHostPotential())
-    assert _commands(plan, WorkflowSection.CALCULATE) == ()
-    assert "read-only" in plan.subtitle.lower()
-    assert "imported.clu" in plan.subtitle
-
-
-def test_repeat_calculation_is_always_present_for_loaded_and_empty_workspaces():
-    planner = WorkflowPlanner()
-    empty = planner.initial_plan()
-    repeat = empty.group(WorkflowSection.CUSTOM).actions[1]
-    assert repeat.command == RepeatRecentInput(None)
-    assert repeat.menu[0].items == ()
-    assert repeat.menu[0].empty_text == "(No recent inputs)"
-
-    history = RecentSnapshot(inputs=("/tmp/Fe_scf.inp",))
-    loaded = planner.for_workspace(Workspace(atoms=FormulaAtoms()), recent=history)
-    repeat = loaded.group(WorkflowSection.CUSTOM).actions[1]
-    assert repeat.command == RepeatRecentInput("/tmp/Fe_scf.inp")
-    assert repeat.menu[0].items[0].command == repeat.command

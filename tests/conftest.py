@@ -18,6 +18,15 @@ def _qt_application() -> QApplication:
     return application
 
 
+@pytest.fixture(autouse=True)
+def _isolated_default_project_repository(tmp_path, monkeypatch):
+    from kkrunner.projects import ProjectRepository
+    from ase2sprkkr_gui import main
+
+    monkeypatch.setattr(main, "default_project_repository",
+                        lambda: ProjectRepository(tmp_path / "default-projects"))
+
+
 @pytest.fixture
 def application(_qt_application):
     return _qt_application
@@ -72,4 +81,70 @@ def make_job_source(tmp_path):
             projects=projects if projects is not None else ProjectRepository(tmp_path / "source-projects"),
             session_manager=session_manager if session_manager is not None else RunManager(MemoryRunStore()),
         )
+    return make
+
+
+@pytest.fixture
+def native_output_result():
+    """A synthetic parsed native result with a captured OUT manifest, not a GUI operation."""
+    from ase2sprkkr import TaskResult
+    from kkrunner.files import FileManifest
+    from kkrunner.files.availability import capture_local_manifest
+
+    def make(path, task="SCF"):
+        result = TaskResult(None, None, path.parent, output_file=path, task_name=task)
+        result.produces_potential = task.upper() == "SCF"
+        result.file_manifest = capture_local_manifest(FileManifest.from_declarations(output_file=path))
+        return result
+
+    return make
+
+
+@pytest.fixture
+def captured_run_windows(monkeypatch):
+    from ase2sprkkr_gui.gui.flows import calculation
+    calls = []
+
+    class Window:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+        def show(self):
+            self.shown = True
+
+        def start(self):
+            assert self.shown
+            self.started = True
+
+    monkeypatch.setattr(calculation, "SprkkrRunWindow", Window)
+    return calls
+
+
+@pytest.fixture
+def finished_project_run(tmp_path):
+    """Persist native input and output with an authoritative completed manifest."""
+    from dataclasses import replace
+    from kkrunner import RunFileState, RunManager, RunState
+    from kkrunner.files import FileManifest
+    from kkrunner.files.availability import capture_local_manifest
+    from kkrunner.projects import ProjectRepository
+    from kkrunner.runs import RunRecord
+
+    def make(parameters, dataset, output_text, metadata, *, output_files=(), **execution):
+        parameters.CONTROL.DATASET = dataset
+        input_path, output_path = (tmp_path / f"{dataset}{suffix}" for suffix in (".inp", ".out"))
+        with input_path.open("w") as stream:
+            parameters.save_to_file(stream, validate=False)
+        output_path.write_text(output_text)
+        projects = ProjectRepository(tmp_path / "projects")
+        project = projects.create("Test")
+        manager = RunManager(project_repository=projects)
+        files = capture_local_manifest(FileManifest.from_declarations(
+            directory=tmp_path, input_file=input_path, output_file=output_path,
+            output_files=output_files,
+        ))
+        run = RunRecord.new(directory=tmp_path, project_id=project.id, files=files,
+                            metadata={"ase2sprkkr": metadata}, processing_required=True, **execution)
+        return manager, projects, manager.store.save(replace(
+            run, state=RunState.FINISHED, file_state=RunFileState.POSTPROCESSED, return_code=0))
     return make

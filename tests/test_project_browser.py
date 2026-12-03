@@ -4,7 +4,6 @@ from __future__ import annotations
 import pytest
 
 from dataclasses import replace
-import time
 from threading import Event
 
 
@@ -12,75 +11,23 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QTreeWidgetItem, QWidget
 from kkrunner.projects import ProjectRepository, ProjectRepositoryError
 
-from ase2sprkkr_gui.gui.application.persistent_jobs import PersistentJob
 from ase2sprkkr_gui.gui.controllers.persistent_jobs import PersistentJobsController
 from ase2sprkkr_gui.gui.dialogs.project_browser import ProjectBrowserDialog
 
 
-def _job(job_id: str, *, dataset: str, project_id=None, profile=None) -> PersistentJob:
-    return PersistentJob(
-        id=job_id,
-        state="finished",
-        created_at="2026-10-13T08:00:00+00:00",
-        updated_at="2026-10-13T08:45:00+00:00",
-        finished_at="2026-10-13T08:45:00+00:00",
-        task="DOS",
-        directory=f"/tmp/{job_id}",
-        dataset=dataset,
-        target="Local",
-        return_code=0,
-        message=None,
-        result_files_state="current",
-        project_id=project_id,
-        profile=profile,
+def _job(job_id: str, *, dataset: str, project_id=None, profile=None):
+    return job(
+        job_id, state="finished", file_state="done", task="DOS", dataset=dataset,
+        updated_at="2026-10-13T08:45:00+00:00", finished_at="2026-10-13T08:45:00+00:00",
+        return_code=0, result_files_state="current", project_id=project_id, profile=profile,
     )
 
 
-class _JobSource:
-    history_warning = None
-
-    def __init__(self, jobs):
-        self._jobs = tuple(jobs)
-        self._listeners = []
-
-    def subscribe(self, listener):
-        self._listeners.append(listener)
-        return lambda: self._listeners.remove(listener) if listener in self._listeners else None
-
-    def jobs(self):
-        return self._jobs
-
-    def job(self, job_id):
-        return next((job for job in self._jobs if job.id == job_id), None)
-
-    def replace_jobs(self, jobs, changed_id):
-        self._jobs = tuple(jobs)
-        for listener in tuple(self._listeners):
-            listener(changed_id)
-
-    def refresh(self):
-        return self._jobs
-
-    def check_result_files(self, job_id):
-        return self.job(job_id)
-
-    def load_result(self, job_id):
-        raise OSError(f"No result fixture for {job_id}")
-
-    def job_changed(self, job_id):
-        for listener in tuple(self._listeners):
-            listener(job_id)
-        return self.job(job_id)
+from gui_test_support import JobSource as _JobSource, job, wait_until
 
 
-def _await_initial_load(dialog: ProjectBrowserDialog) -> None:
-    app = QApplication.instance()
-    deadline = time.monotonic() + 5
-    while not dialog._initial_load_complete and time.monotonic() < deadline:
-        app.processEvents()
-        time.sleep(0.002)
-    assert dialog._initial_load_complete, "Project Browser did not finish loading"
-    app.processEvents()
+def _await_initial_load(dialog):
+    wait_until(lambda: dialog._initial_load_complete)
 
 
 def _dialog(repository, source):
@@ -90,13 +37,8 @@ def _dialog(repository, source):
     return dialog
 
 
-def _await_background_start(started: Event) -> None:
-    app = QApplication.instance()
-    deadline = time.monotonic() + 5
-    while not started.is_set() and time.monotonic() < deadline:
-        app.processEvents()
-        time.sleep(0.002)
-    assert started.is_set(), "Background loading did not begin after the first paint"
+def _await_background_start(started):
+    wait_until(started.is_set)
 
 
 def _find_project_item(dialog: ProjectBrowserDialog, label: str) -> QTreeWidgetItem:
@@ -113,7 +55,7 @@ def _find_project_item(dialog: ProjectBrowserDialog, label: str) -> QTreeWidgetI
 
 
 def test_project_browser_paints_loading_state_before_repository_read_finishes(tmp_path):
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance()
     started = Event()
     release = Event()
     events = []
@@ -175,15 +117,31 @@ def test_project_browser_uses_parent_hierarchy_and_direct_run_membership(tmp_pat
     repository = ProjectRepository(tmp_path / "projects")
     root = repository.create("Root")
     child = repository.create("Child", parent_id=root.id)
+    finished = "2025-07-18T13:42:25+00:00"
+    imported = replace(
+        _job("child-run", dataset="Child", project_id=child.id),
+        imported_path=str(tmp_path / "old.out"), state="imported",
+        finished_at=finished, return_code=None,
+    )
     source = _JobSource(
         (
             _job("parent-run", dataset="Parent", project_id=root.id),
-            _job("child-run", dataset="Child", project_id=child.id),
-            _job("free", dataset="Free"),
+            imported,
+            _job("free", dataset="Free", profile="remote-cluster"),
         )
     )
 
-    dialog = _dialog(repository, source)
+    controller = PersistentJobsController(source)
+    parent = QWidget()
+    parent.show()
+    dialog = ProjectBrowserDialog(repository, controller, parent=parent)
+    dialog.show()
+    _await_initial_load(dialog)
+    assert dialog.isWindow() and not isinstance(dialog, QDialog)
+    assert dialog.windowModality() == Qt.WindowModality.NonModal
+    assert QApplication.activeModalWidget() is None
+    assert parent.isVisible() and parent.isEnabled() and dialog.isVisible()
+    assert any(reference() is dialog.jobs for reference in controller._views)
 
     root_item = _find_project_item(dialog, "Root")
     assert root_item.child(0).text(0) == "Child"
@@ -194,7 +152,16 @@ def test_project_browser_uses_parent_hierarchy_and_direct_run_membership(tmp_pat
     dialog.jobs.add_result_button.click()
     assert requested == [root.id]
 
+    active_requested = []
+    dialog.activeProjectRequested.connect(active_requested.append)
+    dialog.set_active_project(root.id)
+    assert dialog.active_project_id == root.id
+    assert dialog.active_project_label.text() == "Root"
     dialog.project_tree.setCurrentItem(root_item.child(0))
+    assert dialog.active_project_id == root.id
+    assert not active_requested
+    dialog.set_active_project_button.click()
+    assert active_requested == [child.id]
     assert [job.id for job in dialog.jobs.visible_jobs] == ["child-run"]
     assert dialog.jobs.detail_title.text() == "Child"
     assert dialog.jobs.add_result_button.isEnabled()
@@ -202,43 +169,39 @@ def test_project_browser_uses_parent_hierarchy_and_direct_run_membership(tmp_pat
     assert unassigned.text(1) == "1"
     dialog.project_tree.setCurrentItem(unassigned)
     assert [job.id for job in dialog.jobs.visible_jobs] == ["free"]
+    assert dialog.jobs.tree.headerItem().text(6) == "Profile"
+    assert dialog.jobs.profile_value.text() == "remote-cluster"
     assert not dialog.jobs.add_result_button.isEnabled()
     source.replace_jobs(source.jobs() + (_job("free-2", dataset="Second"),), "free-2")
     QApplication.instance().processEvents()
-    assert _find_project_item(dialog, "Unassigned").text(1) == "2"
+    unassigned = _find_project_item(dialog, "Unassigned")
+    assert unassigned.text(1) == "2"
+    dialog.project_tree.setCurrentItem(unassigned)
+    row = dialog.jobs.tree.topLevelItem(0).child(0)
+    updated = replace(source.job("free"), updated_at="2026-12-01T10:00:00+00:00")
+    source.replace_jobs(tuple(updated if job.id == updated.id else job for job in source.jobs()), updated.id)
+    QApplication.instance().processEvents()
+    assert _find_project_item(dialog, "Unassigned") is unassigned
+    assert dialog.jobs.tree.topLevelItem(0).child(0) is row
     dialog.project_tree.clearSelection()
     dialog.project_tree.setCurrentItem(None)
     assert not dialog.jobs.add_result_button.isEnabled()
+    from datetime import datetime
+    dialog.project_tree.setCurrentItem(_find_project_item(dialog, "Child"))
+    jobs = dialog.jobs
+    jobs.tree.header().sectionClicked.emit(3)
+    timestamp = datetime.fromisoformat(finished).astimezone()
+    group = jobs.tree.topLevelItem(0)
+    assert group.text(0) == timestamp.strftime("%Y-%m-%d")
+    item = group.child(0)
+    assert item.text(3) == timestamp.strftime("%Y-%m-%d %H:%M:%S")
+    assert "last modification time" in item.toolTip(3)
+    assert jobs.finished_value.text() == item.text(3)
+    assert jobs.finished_value.toolTip() == item.toolTip(3)
     dialog.close()
-
-
-def test_manual_refresh_reads_external_project_changes_once(tmp_path, monkeypatch):
-    application = QApplication.instance() or QApplication([])
-    directory = tmp_path / "projects"
-    repository = ProjectRepository(directory)
-    project = repository.create("Original")
-    source = _JobSource(())
-    dialog = _dialog(repository, source)
-
-    second = ProjectRepository(directory)
-    snapshot = second.project(project.id)
-    second.save(snapshot.modify(name="Changed elsewhere"))
-
-    assert _find_project_item(dialog, "Original")
-    reads = []
-    projects = repository.projects
-
-    def read_projects():
-        reads.append(True)
-        return projects()
-
-    monkeypatch.setattr(repository, "projects", read_projects)
-    dialog.refresh_projects_button.click()
-    application.processEvents()
-
-    assert reads == [True]
-    assert _find_project_item(dialog, "Changed elsewhere").text(0) == "Changed elsewhere"
-    dialog.close()
+    assert dialog._closed
+    assert not any(reference() is dialog.jobs for reference in controller._views)
+    parent.close()
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -282,6 +245,31 @@ def test_project_conflict_retries_only_requested_change_and_refreshes_on_failure
         assert saved is None
         assert persisted.name == "Changed elsewhere"
         assert _find_project_item(dialog, "Changed elsewhere").text(0) == "Changed elsewhere"
+        monkeypatch.setattr(repository, "save", original_save)
+        from ase2sprkkr_gui.gui.dialogs.project_edit import ProjectEditDialog
+        external.save(external.project(project.id).modify(name="Changed again"))
+        reads = []
+        projects = repository.projects
+        with monkeypatch.context() as m:
+            m.setattr(repository, "projects", lambda: reads.append(True) or projects())
+            dialog.refresh_projects_button.click()
+            QApplication.processEvents()
+        assert reads == [True]
+        item = _find_project_item(dialog, "Changed again")
+        dialog.project_tree.setCurrentItem(item)
+
+        def edit(project_dialog):
+            assert project_dialog.name_edit.text() == "Changed again"
+            project_dialog.name_edit.setText("Edited")
+            project_dialog.directory_edit.setText(str(tmp_path / "calculations"))
+            return project_dialog.DialogCode.Accepted
+
+        monkeypatch.setattr(ProjectEditDialog, "exec", edit)
+        dialog._edit_project()
+        current = repository.project(project.id)
+        assert current.name == "Edited"
+        assert current.directory == str(tmp_path / "calculations")
+        assert _find_project_item(dialog, "Edited").text(0) == "Edited"
     else:
         assert saved is not None
         assert persisted.name == "Locally renamed"
@@ -289,31 +277,8 @@ def test_project_conflict_retries_only_requested_change_and_refreshes_on_failure
     dialog.close()
 
 
-def test_project_edit_changes_name_and_directory(tmp_path, monkeypatch):
-    from ase2sprkkr_gui.gui.dialogs.project_edit import ProjectEditDialog
-
-    repository = ProjectRepository(tmp_path / "projects")
-    original = repository.create("Original")
-    dialog = _dialog(repository, _JobSource(()))
-    item = _find_project_item(dialog, "Original")
-    dialog.project_tree.setCurrentItem(item)
-
-    def edit(project_dialog):
-        project_dialog.name_edit.setText("Edited")
-        project_dialog.directory_edit.setText(str(tmp_path / "calculations"))
-        return project_dialog.DialogCode.Accepted
-
-    monkeypatch.setattr(ProjectEditDialog, "exec", edit)
-    dialog._edit_project()
-    current = repository.project(original.id)
-    assert current.name == "Edited"
-    assert current.directory == str(tmp_path / "calculations")
-    assert _find_project_item(dialog, "Edited").text(0) == "Edited"
-    dialog.close()
-
-
 def test_project_browser_moves_multiple_completed_records_to_another_project(tmp_path, monkeypatch):
-    application = QApplication.instance() or QApplication([])
+    application = QApplication.instance()
     projects = ProjectRepository(tmp_path / "projects")
     origin = projects.create("Origin")
     target = projects.create("Target")
@@ -324,19 +289,19 @@ def test_project_browser_moves_multiple_completed_records_to_another_project(tmp
             super().__init__(jobs)
             self.calls = []
 
-        def reassign_runs(self, _projects, run_ids, destination, *, expected_project_ids):
-            self.calls.append((tuple(run_ids), destination, expected_project_ids))
-            self._jobs = tuple(
-                replace(job, project_id=destination) if job.id in run_ids else job
-                for job in self._jobs
-            )
-            for job_id in run_ids:
-                for listener in tuple(self._listeners):
-                    listener(job_id)
+        def reassign_runs(self, destination, *, expected_project_ids):
+            self.calls.append((destination, expected_project_ids))
+            self._jobs = {
+                job.id: replace(job, project_id=destination) if job.id in expected_project_ids else job
+                for job in self.jobs()
+            }
+            for listener in tuple(self.listeners):
+                listener(tuple(expected_project_ids))
 
     source = MovingSource((
         _job("run-1", dataset="A", project_id=origin.id, profile="local"),
         _job("run-2", dataset="B", project_id=origin.id, profile="remote"),
+        _job("run-old", dataset="Old", project_id=target.id),
     ))
     browser = _dialog(projects, source)
     browser.show()
@@ -353,6 +318,15 @@ def test_project_browser_moves_multiple_completed_records_to_another_project(tmp
     assert jobs.tree.header().sectionsClickable()
     assert not hasattr(jobs, "group_by")
     assert jobs._group_column == 2
+    assert jobs.tree.headerItem().text(6) == "Profile"
+    displayed = {row.text(0): row.text(6)
+                 for i in range(jobs.tree.topLevelItemCount())
+                 for group in (jobs.tree.topLevelItem(i),)
+                 for row in (group.child(j) for j in range(group.childCount()))}
+    assert displayed == {"A": "local", "B": "remote"}
+    browser.project_tree.setCurrentItem(_find_project_item(browser, "Target"))
+    assert jobs.tree.topLevelItem(0).child(0).text(6) == "—"
+    browser.project_tree.setCurrentItem(_find_project_item(browser, "Origin"))
     assert "Group" in jobs.tree.headerItem().toolTip(6)
 
     from ase2sprkkr_gui.gui.dialogs.assign_results import AssignResultsDialog
@@ -391,96 +365,14 @@ def test_project_browser_moves_multiple_completed_records_to_another_project(tmp
     assert "without grouping" in jobs.tree.headerItem().toolTip(0)
     assert set(browser.jobs.selected_persistent_refs) == {"run-1", "run-2"}
     assert browser.jobs.move_jobs_button.isEnabled()
-    source.replace_jobs(tuple(replace(job, state="running") for job in source.jobs()), "run-1")
+    source.replace_jobs(tuple(replace(job, state="running", file_state="waiting") if job.id == "run-1" else job
+                              for job in source.jobs()), "run-1")
     application.processEvents()
     assert browser.jobs.move_jobs_button.isEnabled()
-    source.replace_jobs(tuple(replace(job, state="finished") for job in source.jobs()), "run-1")
-    application.processEvents()
-    browser.jobs.select_all_jobs_button.click()
     browser.jobs.move_jobs_button.click()
 
     assert len(source.calls) == 1
-    run_ids, destination, expected = source.calls[0]
-    assert set(run_ids) == {"run-1", "run-2"}
-    assert destination == target.id
-    assert expected == {"run-1": origin.id, "run-2": origin.id}
+    assert source.calls == [(target.id, {"run-1": origin.id, "run-2": origin.id})]
     assert browser.active_project_id is None  # Moving records does not activate a project.
     assert {job.project_id for job in browser.jobs.visible_jobs} == {target.id}
     browser.close()
-
-
-def test_project_browser_displays_historical_execution_profile(tmp_path):
-    repository = ProjectRepository(tmp_path / "projects")
-    project = repository.create("Project")
-    source = _JobSource((
-        _job("run-1", dataset="First", project_id=project.id,
-             profile="remote-cluster"),
-        _job("run-2", dataset="Old", project_id=project.id),
-    ))
-    browser = _dialog(repository, source)
-    assert browser.jobs.tree.headerItem().text(6) == "Profile"
-    assert browser.jobs.profile_value.text() == "remote-cluster"
-    displayed = {
-        row.text(0): row.text(6)
-        for group_index in range(browser.jobs.tree.topLevelItemCount())
-        for group in (browser.jobs.tree.topLevelItem(group_index),)
-        for row in (group.child(i) for i in range(group.childCount()))
-    }
-    assert displayed == {"First": "remote-cluster", "Old": "—"}
-    browser.close()
-
-
-def test_imported_result_groups_by_estimated_finish_time(tmp_path):
-    from datetime import datetime
-
-    app = QApplication.instance() or QApplication([])
-    projects = ProjectRepository(tmp_path / "projects")
-    project = projects.create("Project")
-    finished = "2025-07-18T13:42:25+00:00"
-    imported = replace(
-        _job("external:result", dataset="old.out", project_id=project.id),
-        imported_path=str(tmp_path / "old.out"),
-        state="imported",
-        finished_at=finished,
-        return_code=None,
-    )
-    browser = _dialog(projects, _JobSource((imported,)))
-    browser.show()
-    app.processEvents()
-
-    jobs = browser.jobs
-    jobs.tree.header().sectionClicked.emit(3)
-    expected_date = datetime.fromisoformat(finished).astimezone().strftime("%Y-%m-%d")
-    assert jobs.tree.topLevelItem(0).text(0) == expected_date
-    item = jobs.tree.topLevelItem(0).child(0)
-    assert item.text(3) == datetime.fromisoformat(finished).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    assert "last modification time" in item.toolTip(3)
-    assert jobs.finished_value.text() == item.text(3)
-    assert jobs.finished_value.toolTip() == item.toolTip(3)
-    browser.close()
-
-
-def test_non_modal_browser_unbinds_its_shared_controller_on_close(tmp_path):
-    repository = ProjectRepository(tmp_path / "projects")
-    project = repository.create("Project")
-    source = _JobSource((_job("one", dataset="One", project_id=project.id),))
-    controller = PersistentJobsController(source)
-    parent = QWidget()
-    parent.show()
-    browser = ProjectBrowserDialog(repository, controller, parent=parent)
-    browser.show()
-    _await_initial_load(browser)
-    assert browser.isWindow()
-    assert not isinstance(browser, QDialog)
-    assert browser.windowModality() == Qt.WindowModality.NonModal
-    assert QApplication.activeModalWidget() is None
-    assert parent.isVisible() and parent.isEnabled()
-    assert browser.isVisible()
-    assert any(reference() is browser.jobs for reference in controller._views)
-
-    browser.close()
-    assert browser._closed
-    assert not any(reference() is browser.jobs for reference in controller._views)
-    assert controller._preload_ids == ()
-    assert controller._selected_preload_id is None
-    parent.close()

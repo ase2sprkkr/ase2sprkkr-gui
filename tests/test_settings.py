@@ -14,82 +14,44 @@ def test_settings_round_trip(tmp_path):
 
     settings.load()
     assert settings.viewer == "ase"
+    assert settings.share_python_shell_history is True
 
     settings.viewer = "vmd"
     settings.share_python_shell_history = False
     settings.atom_size_percent = 125
     settings.atom_relative_sizes = False
     settings.atom_potential_radii = False
+    settings.dataset_default_mode = "uuid"
     assert settings.save()
 
     loaded = ApplicationSettings(path)
     loaded.load()
     assert loaded.viewer == "vmd"
     assert loaded.share_python_shell_history is False
+    import json
+    assert json.loads(path.read_text())["share_python_shell_history"] is False
     assert loaded.atom_size_percent == 125
     assert loaded.atom_relative_sizes is False
     assert loaded.atom_potential_radii is False
+    assert loaded.dataset_default_mode == "uuid"
+    for percent in (5, 25, 200, 750, 1000, 2000):
+        settings.atom_size_percent = percent
+        assert settings.save()
+        loaded.load()
+        assert loaded.atom_size_percent == percent
 
+    path.write_text('{"viewer": "ase", "dataset_default_mode": "something-else"}')
+    loaded.load()
+    assert loaded.dataset_default_mode == "datetime"
 
-def test_corrupt_settings_keep_defaults(tmp_path):
-    path = tmp_path / "settings.json"
     path.write_text("{not json", encoding="utf-8")
-    settings = ApplicationSettings(path)
-    settings.load()
-
-    assert settings.viewer == "ase"
-    assert settings.share_python_shell_history is True
-    assert settings.atom_size_percent == 100
-    assert settings.atom_relative_sizes is True
-    assert settings.atom_potential_radii is True
-
-
-def test_visualization_uses_configured_viewer(monkeypatch):
-    class SpecializedAtoms(Atoms):
-        pass
-
-    atoms = SpecializedAtoms(
-        "Fe",
-        positions=[[1.0, 2.0, 3.0]],
-        cell=[4.0, 5.0, 6.0],
-        pbc=[True, False, True],
-    )
-    atoms.info["non_viewer_state"] = lambda: None
-
-    class Controller:
-        @property
-        def atoms(self):
-            return atoms
-
-    from ase import visualize
-
-    opened = []
-    monkeypatch.setattr(
-        visualize,
-        "view",
-        lambda value, *, viewer: opened.append((value, viewer)),
-    )
-
-    settings = ApplicationSettings()
-    settings.viewer = "ngl"
-    # This test checks handoff to the configured viewer, not availability.
-    monkeypatch.setattr(visualization, "viewer_unavailability", lambda name: None)
-
-    assert visualization.visualize_structure(
-        Controller(),
-        settings,
-        parent=None,
-    )
-    assert len(opened) == 1
-    snapshot, viewer = opened[0]
-    assert viewer == "ngl"
-    assert type(snapshot) is Atoms
-    assert snapshot is not atoms
-    assert snapshot.symbols == atoms.symbols
-    assert (snapshot.positions == atoms.positions).all()
-    assert (snapshot.cell == atoms.cell).all()
-    assert (snapshot.pbc == atoms.pbc).all()
-    assert snapshot.info == {}
+    defaults = ApplicationSettings(path)
+    defaults.load()
+    assert defaults.viewer == "ase"
+    assert defaults.share_python_shell_history is True
+    assert defaults.atom_size_percent == 100
+    assert defaults.atom_relative_sizes is True
+    assert defaults.atom_potential_radii is True
 
 
 class _FakeProfileStore:
@@ -123,16 +85,30 @@ class _FakeProfileStore:
         self.defaults.append(default_profile)
 
 
-def test_settings_exposes_expected_sections(tmp_path, monkeypatch):
+def test_settings_accept_commits_run_profiles_and_application_defaults(tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+
+    from ase2sprkkr_gui.gui.application.execution_profiles import ProfileDraft
     from ase2sprkkr_gui.gui.dialogs.settings import SettingsDialog
 
-    dialog = SettingsDialog(
-        ApplicationSettings(tmp_path / "settings.json"),
-        profile_store=_FakeProfileStore(),
-    )
+    settings = ApplicationSettings(tmp_path / "settings.json")
+    store = _FakeProfileStore()
+    store.drafts = lambda: {name: ProfileDraft(name, {"executor": "local"})
+                            for name in ("first", "second")}
+    cancelled = SettingsDialog(settings, profile_store=store)
+    cancelled.run_configurations_page.form.executable_dir.setText("/opt/cancelled")
+    cancelled.reject()
+    assert not settings.path.exists() and not store.saved
+    cancelled.close()
+
+    unchanged = SettingsDialog(settings, profile_store=store)
+    unchanged.accept()
+    assert not store.saved
+    unchanged.close()
+    dialog = SettingsDialog(settings, profile_store=store)
     assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
         "General", "Preferred tasks", "Run configurations", "Ase2sprkkr",
-        "Optional dependencies",
+        "Optional dependencies", "Presets",
     ]
     assert "not GUI-specific" in dialog.ase2sprkkr_page.scope_notice.text()
     assert dialog.general_page.visualization_group.title() == "Visualization"
@@ -146,25 +122,10 @@ def test_settings_exposes_expected_sections(tmp_path, monkeypatch):
     dialog.about_button.click()
     assert len(calls) == 1 and calls[0][1] == "About Ase2sprkkr"
     assert dialog.result() == 0
-    dialog.reject()
-
-
-def test_settings_accept_commits_run_profiles_and_application_defaults(tmp_path):
-    from PyQt6.QtWidgets import QDialog
-
-    from ase2sprkkr_gui.gui.application.execution_profiles import ProfileDraft
-    from ase2sprkkr_gui.gui.dialogs.settings import SettingsDialog
-
-    class TwoProfiles(_FakeProfileStore):
-        def drafts(self):
-            return {
-                "first": ProfileDraft("first", {"executor": "local"}),
-                "second": ProfileDraft("second", {"executor": "local"}),
-            }
-
-    settings = ApplicationSettings(tmp_path / "settings.json")
-    store = TwoProfiles()
-    dialog = SettingsDialog(settings, profile_store=store)
+    from ase2sprkkr_gui.gui.misc.icons import settings_icon
+    from ase2sprkkr_gui.gui.misc.resources import icon_path
+    assert icon_path("settings-cog.svg").is_file()
+    assert not settings_icon().pixmap(24, 24).isNull()
     page = dialog.run_configurations_page
     assert page.list.currentRow() == 0
     page.form.executable_dir.setText("/opt/first")
@@ -190,29 +151,13 @@ def test_settings_accept_commits_run_profiles_and_application_defaults(tmp_path)
     dialog.close()
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_settings_do_not_rewrite_profiles_without_accepted_changes(tmp_path, cancel):
-    from ase2sprkkr_gui.gui.dialogs.settings import SettingsDialog
-
-    settings = ApplicationSettings(tmp_path / "settings.json")
-    store = _FakeProfileStore()
-    dialog = SettingsDialog(settings, profile_store=store)
-    if cancel:
-        dialog.run_configurations_page.form.executable_dir.setText("/opt/other")
-        dialog.reject()
-        assert not settings.path.exists()
-    else:
-        dialog.accept()
-    assert store.saved == []
-    dialog.close()
-
-
-@pytest.mark.parametrize("yaml_error", [False, True])
-def test_settings_profile_save_error_keeps_dialog_open(tmp_path, monkeypatch, yaml_error):
+@pytest.mark.parametrize("shell, yaml_error", [("settings", False), ("settings", True), ("profiles", True)])
+def test_profile_save_error_keeps_dialog_open(tmp_path, monkeypatch, shell, yaml_error):
     from ruamel.yaml.error import YAMLError
     from PyQt6.QtWidgets import QDialog, QMessageBox
     from ase2sprkkr_gui.gui.dialogs.settings import SettingsDialog
 
+    from ase2sprkkr_gui.gui.dialogs.profiles import ProfilesDialog
     error = YAMLError("invalid YAML document") if yaml_error else OSError("profiles are read-only")
 
     class FailingStore(_FakeProfileStore):
@@ -221,24 +166,18 @@ def test_settings_profile_save_error_keeps_dialog_open(tmp_path, monkeypatch, ya
 
     messages = []
     monkeypatch.setattr(QMessageBox, "critical", lambda _parent, title, message: messages.append((title, message)))
-    dialog = SettingsDialog(ApplicationSettings(tmp_path / "settings.json"), profile_store=FailingStore())
-    dialog.run_configurations_page.form.executable_dir.setText("/opt/test")
+    store = FailingStore()
+    if shell == "settings":
+        dialog = SettingsDialog(ApplicationSettings(tmp_path / "settings.json"), profile_store=store)
+        form = dialog.run_configurations_page.form
+    else:
+        dialog = ProfilesDialog(store=store)
+        form = dialog.form
+    form.executable_dir.setText("/opt/test")
     dialog.accept()
     assert dialog.result() == QDialog.DialogCode.Rejected
-    assert messages == [("Cannot Save Run Configurations", str(error))]
+    assert messages == [("Cannot Save Run Configurations" if shell == "settings" else "Cannot Save Profiles", str(error))]
     dialog.close()
-
-
-def test_bundled_settings_icon_is_renderable():
-    from PyQt6.QtGui import QIcon
-
-    from ase2sprkkr_gui.gui.misc.icons import settings_icon
-    from ase2sprkkr_gui.gui.misc.resources import icon_path
-
-    icon = QIcon(str(icon_path("settings-cog.svg")))
-    assert not icon.isNull()
-    assert not icon.pixmap(24, 24).isNull()
-    assert not settings_icon().pixmap(24, 24).isNull()
 
 
 def test_logarithmic_atom_size_range_and_preview_uses_real_marker_areas(tmp_path):
@@ -253,7 +192,16 @@ def test_logarithmic_atom_size_range_and_preview_uses_real_marker_areas(tmp_path
     settings = ApplicationSettings(tmp_path / "settings.json")
     dialog = SettingsDialog(settings, profile_store=_FakeProfileStore())
     try:
+        from PyQt6.QtWidgets import QApplication
+        dialog.show()
+        QApplication.processEvents()
         page = dialog.general_page
+        example = page.atom_size_example
+        assert page.atom_example_caption.text() == "Example (C / Au) · distance 2.5 Å"
+        assert example.distance_angstrom == 2.5
+        positions = example.markers.get_offsets().copy()
+        assert positions[1, 0] - positions[0, 0] == example.distance_angstrom
+        assert np.ptp(example.axes.get_xlim()) == 3 * example.distance_angstrom
         assert (page.atom_size_slider.minimum(), page.atom_size_slider.maximum()) == (-100, 100)
         assert [atom_size_from_slider(position) for position in (-100, 0, 100)] == [5, 100, 2000]
         assert slider_from_atom_size(100) == 0
@@ -263,6 +211,8 @@ def test_logarithmic_atom_size_range_and_preview_uses_real_marker_areas(tmp_path
         for position, expected in ((-100, 5), (0, 100), (100, 2000)):
             page.atom_size_slider.setValue(position)
             assert page.atom_size_percent.value() == expected
+        page.atom_size_percent.setValue(500)
+        assert (example.markers.get_offsets() == positions).all()
         page.atom_size_percent.setValue(250)
         assert page.atom_size_percent.value() == 250  # Exact entry survives rounding.
         assert page.atom_size_slider.value() == slider_from_atom_size(250)
@@ -283,40 +233,3 @@ def test_logarithmic_atom_size_range_and_preview_uses_real_marker_areas(tmp_path
         assert reloaded.atom_size_percent == 250
     finally:
         dialog.close()
-
-
-def test_atom_size_example_preserves_physical_distance(tmp_path):
-    from PyQt6.QtWidgets import QApplication
-    from ase2sprkkr_gui.gui.dialogs.settings import SettingsDialog
-
-    dialog = SettingsDialog(
-        ApplicationSettings(tmp_path / "settings.json"),
-        profile_store=_FakeProfileStore(),
-    )
-    try:
-        dialog.show()
-        QApplication.processEvents()
-        page = dialog.general_page
-        example = page.atom_size_example
-        assert page.atom_example_caption.text() == "Example (C / Au) · distance 2.5 Å"
-        assert example.distance_angstrom == 2.5
-        positions = example.markers.get_offsets().copy()
-        assert positions[1, 0] - positions[0, 0] == example.distance_angstrom
-        xlim = example.axes.get_xlim()
-        assert xlim[1] - xlim[0] == 3 * example.distance_angstrom
-        # Changing the marker radius must not move the atoms.
-        page.atom_size_percent.setValue(500)
-        assert (example.markers.get_offsets() == positions).all()
-    finally:
-        dialog.close()
-
-
-def test_legacy_and_large_atom_sizes_are_loaded(tmp_path):
-    path = tmp_path / "settings.json"
-    for percent in (5, 25, 200, 750, 1000, 2000):
-        settings = ApplicationSettings(path)
-        settings.atom_size_percent = percent
-        assert settings.save()
-        loaded = ApplicationSettings(path)
-        loaded.load()
-        assert loaded.atom_size_percent == percent

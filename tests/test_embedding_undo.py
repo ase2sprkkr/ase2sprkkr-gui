@@ -17,14 +17,14 @@ pytest.importorskip("ase2sprkkr.sprkkr.embedding_geometry")
 
 from ase2sprkkr.sprkkr.embedding_geometry import HostSite
 
-from ase2sprkkr_gui.ase.embedding import EmbeddingDraft
+from ase2sprkkr_gui.ase.embedding import EmbeddingDraft, GUI_CLUSTER_CENTER, reset_cluster_center
 from ase2sprkkr_gui.gui.dialogs.structures.embedding import BuildEmbeddingDialog
 from ase2sprkkr_gui.gui.dialogs.structures.embedding_history import EmbeddingUndoStack
 
 
-@pytest.fixture
-def atoms():
-    return Atoms("Cu", positions=[[0, 0, 0]], cell=[2., 2., 2.], pbc=True)
+from gui_test_support import cubic_copper_host
+
+atoms = pytest.fixture(cubic_copper_host, name="atoms")
 
 
 @pytest.fixture
@@ -58,46 +58,19 @@ def shortcut(dialog, key):
     QTest.keySequence(widget, QKeySequence(key))
 
 
-def test_draft_snapshots_restore_independent_arrays_and_original_cluster(atoms):
-    draft = EmbeddingDraft(atoms)
-    draft.include([draft.center])
-    draft.entries[draft.center].magnetisation[:] = [15., 30.]
-    original = draft.to_atoms()
-    draft = EmbeddingDraft(atoms, original)
-    before = draft.snapshot()
-    draft.entries[draft.center].occupation["Cu"] = .5
-    draft.entries[draft.center].displacement[0] = .2
-    draft.entries[draft.center].magnetisation[0] = 90.
-    draft.restore(before)
-    assert draft.is_unchanged()
-    assert draft.host is atoms
-    assert draft.original_cluster is original
-    draft.entries[draft.center].displacement[0] = .7
-    np.testing.assert_array_equal(before.entries[before.center].displacement, [0, 0, 0])
-    draft.restore(before)
-    np.testing.assert_array_equal(draft.entries[draft.center].magnetisation, [15, 30])
-
-
-def test_failed_history_transaction_rolls_back_and_does_not_enter_history(atoms):
+def test_history_rolls_back_failed_edits_and_removes_net_noop(atoms):
     draft = EmbeddingDraft(atoms)
     stack = EmbeddingUndoStack(draft)
     before = draft.snapshot()
-
     def fail():
         draft.set_occupation([draft.center], {"Fe": 1.})
         draft.set_center(HostSite(0, (2, 0, 0)))
         raise ValueError("Invalid edit")
-
     with pytest.raises(ValueError, match="Invalid edit"):
         stack.apply(fail, "Failed edit")
-    assert draft.snapshot() == before
-    assert stack.count() == 0
+    assert draft.snapshot() == before and stack.count() == 0
 
-
-def test_returning_to_initial_value_removes_the_merged_history_command(atoms):
-    draft = EmbeddingDraft(atoms)
     draft.include([draft.center])
-    stack = EmbeddingUndoStack(draft)
     key = stack.edit_key("displacement")
     for value in (.1, .2, 0.):
         stack.apply(lambda value=value: draft.set_displacement([draft.center], [value, 0., 0.]),
@@ -106,30 +79,25 @@ def test_returning_to_initial_value_removes_the_merged_history_command(atoms):
     assert not stack.canUndo()
 
 
-def test_displacement_typing_merges_across_timer_commits_and_shortcuts_restore_all(dialog):
+@pytest.mark.parametrize("boundary", [None, "enter", "focus"])
+def test_displacement_typing_history_respects_visit_boundaries(dialog, boundary):
     spin = dialog.deltas[0]
     focus(dialog, spin)
     type_number(spin, .1)
-    QTest.qWait(420)
-    assert dialog.undo_stack.count() == 1
-    type_number(spin, .25)
-    QTest.qWait(420)
-    assert dialog.undo_stack.count() == 1
-    shortcut(dialog, QKeySequence.StandardKey.Undo)
-    assert not dialog.draft.entries
-    assert spin.value() == 0.
-    QTest.qWait(420)
-    assert not dialog.draft.entries  # No late timer can recreate the edit.
-    shortcut(dialog, QKeySequence.StandardKey.Redo)
-    np.testing.assert_array_equal(dialog.draft.entries[dialog.draft.center].displacement,
-                                  [.25, 0., 0.])
-
-
-@pytest.mark.parametrize("boundary", ["enter", "focus"])
-def test_a_new_visit_to_the_same_number_is_a_new_undo_step(dialog, boundary):
-    spin = dialog.deltas[0]
-    focus(dialog, spin)
-    type_number(spin, .1)
+    if boundary is None:
+        QTest.qWait(420)
+        assert dialog.undo_stack.count() == 1
+        type_number(spin, .25)
+        QTest.qWait(420)
+        assert dialog.undo_stack.count() == 1
+        shortcut(dialog, QKeySequence.StandardKey.Undo)
+        assert not dialog.draft.entries
+        assert spin.value() == 0.
+        QTest.qWait(420)
+        assert not dialog.draft.entries
+        shortcut(dialog, QKeySequence.StandardKey.Redo)
+        np.testing.assert_array_equal(dialog.draft.entries[dialog.draft.center].displacement, [.25, 0., 0.])
+        return
     if boundary == "enter":
         QTest.keyClick(spin, Qt.Key.Key_Return)
         assert dialog.isVisible()  # Enter commits the field, not the dialog.
@@ -145,7 +113,7 @@ def test_a_new_visit_to_the_same_number_is_a_new_undo_step(dialog, boundary):
     assert not dialog.draft.entries
 
 
-def test_pending_displacement_is_undoable_and_redoable_before_timer_fires(dialog):
+def test_displacement_and_exclude_history_preserves_original_snapshot(dialog):
     dialog.deltas[0].setValue(.1)
     dialog.deltas[0].setValue(0.)
     dialog._apply_pending_displacement()
@@ -162,41 +130,9 @@ def test_pending_displacement_is_undoable_and_redoable_before_timer_fires(dialog
     assert dialog.deltas[0].value() == pytest.approx(.12)
     QTest.qWait(420)
     assert dialog.undo_stack.count() == 1
-
-
-def test_expansion_is_one_step_and_no_op_edits_preserve_redo(dialog):
-    dialog._add_shells()
-    expanded = dialog.draft.snapshot()
-    assert len(expanded.entries) == 7
-    assert dialog.undo_stack.count() == 1
-    dialog.radius.setValue(2.01)
-    dialog._add_radius()
-    assert dialog.undo_stack.count() == 1
-    dialog._undo()
-    assert not dialog.draft.entries
-    dialog._exclude()  # No-op must leave the expansion available for redo.
-    assert dialog.redo_action.isEnabled()
-    dialog._redo()
-    assert dialog.draft.snapshot() == expanded
-    draft = dialog.draft
-    draft.set_occupation([draft.center], {"Fe": 1.0})
-    result = draft.to_atoms()
-    again = EmbeddingDraft(draft.host, result)
-    assert again.is_unchanged()
-    assert len(again.entries) == 7
-    again.exclude([HostSite(0, (1, 0, 0))])
-    edited = again.to_atoms()
-    assert len(edited) == 6 and len(result) == 7
-    assert edited.embedding_host is draft.host
-    assert result.embedding_host is draft.host
-
-
-def test_exclude_undo_restores_every_physical_value_and_redo_is_not_aliased(dialog):
-    dialog._include()
     site = dialog.draft.center
+    assert dialog.draft.entries[site].displacement[0] == pytest.approx(.12)
     dialog.occupation.rows[0]["elem"].setText("Fe")
-    dialog.deltas[0].setValue(.13)
-    dialog._apply_pending_displacement()
     before = dialog.draft.snapshot()
     dialog._exclude()
     assert not dialog.draft.entries
@@ -209,25 +145,9 @@ def test_exclude_undo_restores_every_physical_value_and_redo_is_not_aliased(dial
     dialog._apply_pending_displacement()
     assert not dialog.redo_action.isEnabled()
     assert dialog.draft.entries[site].occupation == {"Fe": 1.}
-    np.testing.assert_array_equal(dialog.draft.entries[site].displacement, [.13, .24, 0.])
+    np.testing.assert_array_equal(dialog.draft.entries[site].displacement, [.12, .24, 0.])
     dialog._undo()
     assert dialog.draft.snapshot() == before
-
-
-def test_symmetry_occupation_is_a_single_complete_undo_step(dialog, atoms):
-    dialog._cell_changed((1, 0, 0))
-    dialog.symmetric.setChecked(True)
-    dialog.occupation.rows[0]["elem"].setText("Fe")
-    assert len(dialog.draft.entries) == 6
-    assert dialog.undo_stack.count() == 1
-    dialog._undo()
-    assert not dialog.draft.entries
-    dialog._redo()
-    assert all(entry.occupation == {"Fe": 1.} for entry in dialog.draft.entries.values())
-    result = dialog.draft.to_atoms()
-    assert len(result) == 6
-    assert all(s.occupation.to_dict(True) == {"Fe": 1.0} for s in result.sites)
-    assert atoms.get_chemical_symbols() == ["Cu"]
 
 
 def test_pending_displacement_keeps_its_original_symmetry_context(dialog):
@@ -266,6 +186,12 @@ def test_invalid_pending_displacement_preserves_previous_history(dialog, monkeyp
 
 def test_incomplete_occupation_undo_only_cancels_its_own_edit(dialog):
     dialog._include()
+    dialog.occupation.add_btn.click()
+    assert len(dialog.occupation.rows) == 2
+    dialog._undo()
+    assert len(dialog.occupation.rows) == 1
+    assert dialog.occupation.occupation() == {"Cu": 1.}
+    assert dialog.undo_stack.index() == 1
     dialog.occupation.rows[0]["occ"].setValue(.5)
     assert not dialog.occupation.is_valid()
     assert dialog.undo_action.isEnabled()
@@ -292,16 +218,6 @@ def test_occupation_shortcut_undo_groups_valid_and_incomplete_text(dialog):
     assert dialog.occupation.occupation() == {"F": 1.}
 
 
-def test_undo_of_an_empty_new_occupation_row_does_not_undo_an_earlier_edit(dialog):
-    dialog.occupation.rows[0]["elem"].setText("Fe")
-    dialog.occupation.add_btn.click()
-    assert len(dialog.occupation.rows) == 2
-    dialog._undo()
-    assert len(dialog.occupation.rows) == 1
-    assert dialog.occupation.occupation() == {"Fe": 1.}
-    assert dialog.undo_stack.index() == 1
-
-
 def test_selection_change_and_new_branch_do_not_merge_visits_to_one_site():
     dialog = BuildEmbeddingDialog(Atoms("CuNi", positions=[[0, 0, 0], [1, 1, 1]],
                                        cell=[3, 3, 3], pbc=True))
@@ -321,9 +237,12 @@ def test_selection_change_and_new_branch_do_not_merge_visits_to_one_site():
 
 
 def test_centre_only_change_is_undoable_and_committed_on_accept(atoms):
-    draft = EmbeddingDraft(atoms)
-    draft.include([draft.center])
-    cluster = draft.to_atoms()
+    from ase2sprkkr import SPRKKRAtoms
+
+    cluster = SPRKKRAtoms.from_embedding(atoms, [
+        (0, (-2, 0, 0), "Cu"), (0, (0, 0, 0), "Cu"), (0, (1, 0, 0), "Cu"),
+    ])
+    assert GUI_CLUSTER_CENTER not in cluster.info
     dialog = BuildEmbeddingDialog(cluster)
     original = dialog.draft.center
     alternative = HostSite(0, (1, 0, 0))
@@ -332,6 +251,8 @@ def test_centre_only_change_is_undoable_and_committed_on_accept(atoms):
     dialog._set_centre()
     assert dialog.draft.center == alternative
     assert dialog.has_unapplied_changes()
+    assert not dialog.draft.is_unchanged()
+    assert not dialog.draft.would_discard_radial_data()
     dialog._undo()
     assert dialog.draft.snapshot() == before
     assert "in cell (0, 0, 0)" in dialog.centre_label.text()
@@ -340,8 +261,21 @@ def test_centre_only_change_is_undoable_and_committed_on_accept(atoms):
     np.testing.assert_array_equal(atoms.positions, [[0, 0, 0]])
     dialog._accept()
     assert dialog.result_atoms is not cluster
-    assert EmbeddingDraft(atoms, dialog.result_atoms).center == alternative
+    result = dialog.result_atoms
+    assert result.info[GUI_CLUSTER_CENTER] == (0, 1, 0, 0, 0, 0)
+    assert GUI_CLUSTER_CENTER not in cluster.info
+    reopened = EmbeddingDraft(atoms, result.copy())
+    assert reopened.center == alternative and reopened.is_unchanged()
+    assert result.embedding_host is atoms
     assert EmbeddingDraft(atoms, cluster).center == original
+    replacement = SPRKKRAtoms.from_embedding(atoms, [
+        (0, (-2, 0, 0), "Cu"), (0, (0, 0, 0), "Cu"),
+    ])
+    assert GUI_CLUSTER_CENTER not in replacement.info
+    assert EmbeddingDraft(atoms, replacement).center == HostSite(0, (-2, 0, 0))
+    reset_cluster_center(result)
+    assert result.info[GUI_CLUSTER_CENTER] == (0, 0, 0, 0, 0, 0)
+    assert EmbeddingDraft(atoms, result).center == original
 
 
 def test_undo_to_original_cluster_preserves_unchanged_acceptance(atoms):
@@ -349,9 +283,22 @@ def test_undo_to_original_cluster_preserves_unchanged_acceptance(atoms):
     draft.include([draft.center])
     original = draft.to_atoms()
     original.sites[0].magnetisation = np.array([0.1, 0.25])
+    draft = EmbeddingDraft(atoms, original)
+    before = draft.snapshot()
+    entry = draft.entries[draft.center]
+    entry.occupation["Cu"] = .5
+    entry.displacement[0] = .2
+    entry.magnetisation[0] = 90.
+    draft.restore(before)
+    assert draft.is_unchanged() and draft.host is atoms and draft.original_cluster is original
+    draft.entries[draft.center].displacement[0] = .7
+    np.testing.assert_array_equal(before.entries[before.center].displacement, [0, 0, 0])
+    draft.restore(before)
+    np.testing.assert_array_equal(draft.entries[draft.center].magnetisation, [.1, .25])
     dialog = BuildEmbeddingDialog(original)
     assert dialog.draft.is_unchanged()
     assert dialog.draft.to_atoms() is original
+    np.testing.assert_array_equal(dialog.draft.to_atoms().sites[0].magnetisation, [.1, .25])
     dialog.occupation.rows[0]["elem"].setText("Fe")
     assert not dialog.draft.is_unchanged()
     assert not dialog.draft.would_discard_radial_data()

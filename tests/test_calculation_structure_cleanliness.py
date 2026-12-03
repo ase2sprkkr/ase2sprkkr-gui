@@ -3,49 +3,47 @@ from __future__ import annotations
 
 import pytest
 from ase import Atoms
+from kkrunner.files import FileVersion
 
 from ase2sprkkr_gui.gui.application import historical_state
 from ase2sprkkr_gui.gui.application.execution_cancellation import RunCancellation
 from ase2sprkkr_gui.gui.application.result_loading import LoadedResult
 from ase2sprkkr_gui.gui.application.sprkkr_execution import SprkkrExecution
-from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
-from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceController
 
 
-class _Parameters:
-    def copy(self, *, copy_values: bool):
-        assert copy_values
-        return _Parameters()
-
-
-def _controller(tmp_path):
-    return WorkspaceController(
-        WorkspaceState(
-            atoms=Atoms("Fe"),
-            input_parameters=_Parameters(),
-            directory=str(tmp_path),
-        )
-    )
+from gui_test_support import Parameters as _Parameters, workspace_controller as _controller, task_result
 
 
 def _calculation_result(atoms, potential):
-    class Result:
-        task_name = "SCF"
-        produces_potential = True
-
-    return LoadedResult(
-        result=Result(),
-        output_path=None,
-        potential_path=potential,
-        atoms=atoms,
-        potential_error=None,
-        directory=str(potential.parent),
-    )
+    return LoadedResult(task_result("SCF", produces_potential=True), atoms=atoms, potential_path=potential,
+                        parsed_potential_version=FileVersion.capture(potential))
 
 
-def test_failed_submission_does_not_publish_a_new_workspace_revision(tmp_path, monkeypatch):
+def test_file_backed_result_restoration_and_failed_submission_keep_structure_clean(tmp_path, monkeypatch):
     controller = _controller(tmp_path)
     controller.mark_structure_saved(controller.structure_generation)
+    request = controller.create_calculation_request()
+    potential = tmp_path / "Fe.pot"
+    potential.write_text("available potential", encoding="utf-8")
+
+    adoption = controller.adopt_result(
+        _calculation_result(Atoms("Fe"), potential), request=request
+    )
+
+    assert adoption.workspace_updated
+    assert adoption.record is not None
+    assert not controller.has_unsaved_structure
+
+    controller.replace_structure(Atoms("Cu"))
+    assert controller.has_unsaved_structure
+    monkeypatch.setattr(
+        historical_state, "load_potential_version", lambda path, version, **kwargs: Atoms("Fe")
+    )
+
+    controller.use_result_state(adoption.record.id)
+
+    assert controller.atoms.get_chemical_symbols() == ["Fe"]
+    assert not controller.has_unsaved_structure
     controller.use_for_new_calculation()
     assert not controller.has_unsaved_structure
     generation = controller.structure_generation
@@ -54,7 +52,7 @@ def test_failed_submission_does_not_publish_a_new_workspace_revision(tmp_path, m
     class ConflictingRun:
         record = None
 
-        def submit(self):
+        def run(self, *, validate_inputs=None, on_submitted=None):
             raise RuntimeError("conflicting calculation")
 
     class Calculator:
@@ -81,30 +79,3 @@ def test_failed_submission_does_not_publish_a_new_workspace_revision(tmp_path, m
     assert controller.has_unsaved_structure
     controller.use_for_new_calculation()
     assert controller.has_unsaved_structure
-
-
-def test_file_backed_calculation_result_and_restoration_are_not_unsaved_edits(tmp_path, monkeypatch):
-    controller = _controller(tmp_path)
-    controller.mark_structure_saved(controller.structure_generation)
-    request = controller.create_calculation_request()
-    potential = tmp_path / "Fe.pot"
-    potential.write_text("available potential", encoding="utf-8")
-
-    adoption = controller.adopt_calculation_result(
-        _calculation_result(Atoms("Fe"), potential), request=request
-    )
-
-    assert adoption.workspace_updated
-    assert adoption.record is not None
-    assert not controller.has_unsaved_structure
-
-    controller.replace_structure(Atoms("Cu"))
-    assert controller.has_unsaved_structure
-    monkeypatch.setattr(
-        historical_state, "load_potential_version", lambda _version: Atoms("Fe")
-    )
-
-    controller.use_result_state(adoption.record.id)
-
-    assert controller.atoms.get_chemical_symbols() == ["Fe"]
-    assert not controller.has_unsaved_structure

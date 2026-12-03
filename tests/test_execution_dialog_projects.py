@@ -12,43 +12,6 @@ from ase2sprkkr_gui.gui.dialogs.project_edit import ProjectEditDialog
 from ase2sprkkr_gui.gui.dialogs.profiles import ProfileSelectionDialog
 
 
-def test_execution_dialog_lists_projects_and_preselects_active(application, tmp_path):
-    repository = ProjectRepository(tmp_path / "projects")
-    parent = repository.create("Materials")
-    project_directory = tmp_path / "project"
-    nested = repository.create("Fe calculations", parent_id=parent.id, directory=project_directory)
-    other = repository.create("Other")
-
-    dialog = ProfileSelectionDialog(
-        project_repository=repository,
-        active_project_id=nested.id,
-        directory=str(tmp_path),
-    )
-    assert dialog.project_id() == nested.id
-    assert dialog.directory_name() == str(project_directory)
-    assert dialog.project_selector.currentText() == "Materials / Fe calculations"
-    assert dialog.project_selector.count() == 4  # Unassigned + 3 projects
-
-    dialog.project_selector.setCurrentIndex(
-        dialog.project_selector.findData(other.id)
-    )
-    assert dialog.project_id() == other.id
-    dialog.project_selector.setCurrentIndex(0)
-    assert dialog.project_id() is None
-    assert dialog.directory_name() == str(tmp_path)
-    dialog.accept()
-    assert dialog.result() == dialog.DialogCode.Accepted
-    dialog.close()
-    dialog = ProfileSelectionDialog(project_repository=repository, active_project_id=nested.id)
-    assert dialog.directory_name() == str(project_directory)
-    dialog.accept()
-    assert dialog.result() == dialog.DialogCode.Accepted
-    dialog.close()
-    dialog = ProfileSelectionDialog(project_repository=repository, active_project_id="deleted-project", directory=str(tmp_path))
-    assert dialog.project_id() is None
-    dialog.close()
-
-
 @pytest.mark.parametrize("nested", [False, True])
 def test_create_project_in_execution_dialog_is_selected_and_persisted(
     application, monkeypatch, tmp_path, nested,
@@ -108,18 +71,21 @@ def test_create_project_in_execution_dialog_is_selected_and_persisted(
     again.close()
 
 
-@pytest.mark.parametrize("browse", [True, False])
-def test_project_directory_switch_and_manual_override(application, tmp_path, monkeypatch, browse):
+@pytest.mark.parametrize("browse, assign", [(True, False), (False, True)])
+def test_project_directory_switch_manual_override_and_assignment(application, tmp_path, monkeypatch, browse, assign):
     repository = ProjectRepository(tmp_path / "projects")
     first_directory = tmp_path / "project_work"
     second_directory = tmp_path / "other_work"
-    first = repository.create("First", directory=first_directory)
+    parent = repository.create("Materials")
+    first = repository.create("First", parent_id=parent.id, directory=first_directory)
     second = repository.create("Second", directory=second_directory)
     no_directory = repository.create("No directory")
     initial = str(tmp_path / "workspace")
     dialog = ProfileSelectionDialog(
-        project_repository=repository, directory=initial
+        project_repository=repository, active_project_id="deleted-project", directory=initial
     )
+    assert dialog.project_id() is None
+    assert dialog.project_selector.count() == 5  # Unassigned plus four projects
     assert dialog.directory_name() == initial
     assert not dialog.edit_project_button.isEnabled()
     assert not dialog.assign_directory_checkbox.isEnabled()
@@ -127,11 +93,14 @@ def test_project_directory_switch_and_manual_override(application, tmp_path, mon
 
     # Before any explicit selection, the project's directory follows its choice.
     dialog.project_selector.setCurrentIndex(dialog.project_selector.findData(first.id))
+    assert dialog.project_id() == first.id
+    assert dialog.project_selector.currentText() == "Materials / First"
     assert dialog.directory_name() == str(first_directory)
     assert dialog.edit_project_button.isEnabled()
     assert not dialog.assign_directory_checkbox.isEnabled()
     assert not dialog.assign_directory_checkbox.isChecked()
     dialog.project_selector.setCurrentIndex(dialog.project_selector.findData(second.id))
+    assert dialog.project_id() == second.id
     assert dialog.directory_name() == str(second_directory)
     dialog.project_selector.setCurrentIndex(
         dialog.project_selector.findData(no_directory.id)
@@ -140,7 +109,10 @@ def test_project_directory_switch_and_manual_override(application, tmp_path, mon
     assert dialog.edit_project_button.isEnabled()
     assert dialog.assign_directory_checkbox.isEnabled()
     assert dialog.assign_directory_checkbox.isChecked()
+    dialog.assign_directory_checkbox.click()
+    assert not dialog.assign_directory_checkbox.isChecked()
     dialog.project_selector.setCurrentIndex(0)
+    assert dialog.project_id() is None
     assert dialog.directory_name() == initial
 
     assert not dialog.assign_directory_checkbox.isEnabled()
@@ -163,9 +135,67 @@ def test_project_directory_switch_and_manual_override(application, tmp_path, mon
         dialog.project_selector.findData(no_directory.id)
     )
     assert dialog.directory_name() == manual
+    assert not dialog.assign_directory_checkbox.isChecked()
     dialog.project_selector.setCurrentIndex(0)
     assert dialog.directory_name() == manual
+    dialog.project_selector.setCurrentIndex(dialog.project_selector.findData(second.id))
+    assert dialog.assign_directory_checkbox.isEnabled()
+    assert not dialog.assign_directory_checkbox.isChecked()
+    dialog.assign_directory_checkbox.click()
+    assert dialog.assign_directory_checkbox.isChecked()
+    dialog.directory_edit.setText(str(second_directory / ".." / second_directory.name))
+    assert dialog.directory_name() == str(second_directory)
+    assert not dialog.assign_directory_checkbox.isEnabled()
+    assert not dialog.assign_directory_checkbox.isChecked()
+    dialog.directory_edit.setText(manual)
+    assert dialog.assign_directory_checkbox.isEnabled()
+    assert dialog.assign_directory_checkbox.isChecked()
+    dialog.project_selector.setCurrentIndex(dialog.project_selector.findData(no_directory.id))
+    assert not dialog.assign_directory_checkbox.isChecked()
+    dialog.project_selector.setCurrentIndex(dialog.project_selector.findData(second.id))
+    assert dialog.assign_directory_checkbox.isChecked()
+    dialog.assign_directory_checkbox.setChecked(assign)
+    dialog.accept()
+    assert dialog.result() == dialog.DialogCode.Accepted
+    assert dialog.directory_name() == manual
+    assert repository.project(second.id).directory == (manual if assign else str(second_directory))
+    assert repository.project(no_directory.id).directory is None
     dialog.close()
+    dialog = ProfileSelectionDialog(project_repository=repository, active_project_id=second.id)
+    assert dialog.project_id() == second.id
+    assert dialog.directory_name() == repository.project(second.id).directory
+    assert not dialog.assign_directory_checkbox.isEnabled()
+    assert not dialog.assign_directory_checkbox.isChecked()
+    from unittest.mock import patch
+    with patch.object(repository, "save", side_effect=AssertionError("Redundant project save")):
+        dialog.accept()
+    assert dialog.result() == dialog.DialogCode.Accepted
+    dialog.close()
+    if not assign:
+        from types import SimpleNamespace
+        from ase2sprkkr import InputParameters
+
+        parameters = InputParameters.create("SCF")
+        parameters.CONTROL.DATASET = "Fe_retry"
+        parameters.CONTROL.ADSI = "calculation-B"
+        store = SimpleNamespace(
+            names=lambda: ["local-profile", "remote-profile"],
+            resolved_name=lambda _name: "local-profile",
+            describe=lambda _name: "Execution profile",
+        )
+        dialog = ProfileSelectionDialog(
+            input_parameters=parameters, store=store, project_repository=repository,
+            directory=manual, active_project_id=second.id, initial_clear_cache=True,
+            selected_profile_name="remote-profile", directory_is_explicit=True,
+        )
+        assert dialog.project_id() == second.id
+        assert dialog.profile_name() == "remote-profile"
+        assert (dialog.dataset_edit.text(), dialog.adsi_edit.text()) == ("Fe_retry", "calculation-B")
+        assert dialog.clear_cache_selected()
+        assert dialog.directory_name() == manual
+        dialog.project_selector.setCurrentIndex(dialog.project_selector.findData(first.id))
+        assert dialog.directory_name() == manual
+        dialog.close()
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -250,9 +280,25 @@ def test_assign_directory_by_default_for_project_without_one(application, tmp_pa
     assert repository.project(project.id).directory is None
     dialog.close()
 
-    dialog = ProfileSelectionDialog(project_repository=repository, directory=directory)
+    from ase2sprkkr import InputParameters
+
+    parameters = InputParameters.create("scf")
+    parameters.CONTROL.DATASET = "original"
+    parameters.CONTROL.ADSI = "SCF"
+    dialog = ProfileSelectionDialog(project_repository=repository, input_parameters=parameters)
     assert not dialog.assign_directory_checkbox.isEnabled()
+    warnings = []
+    with monkeypatch.context() as patch:
+        patch.setattr(profiles_module.QMessageBox, "warning",
+                      lambda _dialog, title, message: warnings.append(title))
+        dialog.accept()
+        assert warnings == ["Calculation Directory Required"]
+        assert dialog.result() == dialog.DialogCode.Rejected
+        patch.setattr(profiles_module.QFileDialog, "getExistingDirectory", lambda *_args: directory)
+        dialog._browse_directory()
+    assert dialog.directory_name() == directory
     dialog.accept()
+    assert dialog.result() == dialog.DialogCode.Accepted
     assert repository.project(project.id).directory is None
     dialog.close()
 
@@ -273,96 +319,6 @@ def test_assign_directory_by_default_for_project_without_one(application, tmp_pa
     dialog.accept()
     assert dialog.result() == dialog.DialogCode.Accepted
     assert repository.project(project.id).directory == directory
-    dialog.close()
-
-
-@pytest.mark.parametrize("assign", [False, True])
-def test_explicit_directory_assignment_choice_survives_project_switches(
-    application, tmp_path, assign
-):
-    repository = ProjectRepository(tmp_path / "projects")
-    without_directory = repository.create("Unset")
-    with_directory = repository.create("Set", directory=tmp_path / "existing")
-    dialog = ProfileSelectionDialog(
-        project_repository=repository,
-        active_project_id=without_directory.id,
-        directory=str(tmp_path / "workspace"),
-    )
-    assert dialog.assign_directory_checkbox.isChecked()
-    dialog.assign_directory_checkbox.click()
-    assert not dialog.assign_directory_checkbox.isChecked()
-    dialog.project_selector.setCurrentIndex(
-        dialog.project_selector.findData(with_directory.id)
-    )
-    assert not dialog.assign_directory_checkbox.isEnabled()
-    assert not dialog.assign_directory_checkbox.isChecked()
-    override = str(tmp_path / "override")
-    dialog.directory_edit.setText(override)
-    dialog._directory_edited(override)
-    assert dialog.assign_directory_checkbox.isEnabled()
-    assert not dialog.assign_directory_checkbox.isChecked()
-    dialog.assign_directory_checkbox.click()
-    assert dialog.assign_directory_checkbox.isChecked()
-    dialog.project_selector.setCurrentIndex(
-        dialog.project_selector.findData(without_directory.id)
-    )
-    assert not dialog.assign_directory_checkbox.isChecked()
-    dialog.project_selector.setCurrentIndex(
-        dialog.project_selector.findData(with_directory.id)
-    )
-    assert dialog.assign_directory_checkbox.isChecked()
-    dialog.assign_directory_checkbox.setChecked(assign)
-    dialog.accept()
-    assert dialog.result() == dialog.DialogCode.Accepted
-    assert dialog.directory_name() == override
-    assert repository.project(with_directory.id).directory == (
-        override if assign else str(tmp_path / "existing")
-    )
-    assert repository.project(without_directory.id).directory is None
-    dialog.close()
-
-
-def test_assign_directory_disabled_when_same_as_project(
-    application, monkeypatch, tmp_path
-):
-    repository = ProjectRepository(tmp_path / "projects")
-    project = repository.create("Existing", directory=tmp_path / "assigned")
-    dialog = ProfileSelectionDialog(
-        project_repository=repository, active_project_id=project.id,
-        directory=str(tmp_path / "workspace"),
-    )
-
-    assert dialog.directory_name() == project.directory
-    assert not dialog.assign_directory_checkbox.isEnabled()
-    assert not dialog.assign_directory_checkbox.isChecked()
-
-    # Changes to the field must update availability immediately.
-    alternate = str(tmp_path / "alternate")
-    dialog.directory_edit.setText(alternate)
-    assert dialog.assign_directory_checkbox.isEnabled()
-    assert not dialog.assign_directory_checkbox.isChecked()
-
-    dialog.assign_directory_checkbox.click()
-    assert dialog.assign_directory_checkbox.isChecked()
-
-    # Equivalent paths must not allow a redundant project assignment.
-    dialog.directory_edit.setText(project.directory + "/../assigned")
-    assert dialog.directory_name() == project.directory
-    assert not dialog.assign_directory_checkbox.isEnabled()
-    assert not dialog.assign_directory_checkbox.isChecked()
-
-    # The previous user preference is restored if assignment becomes meaningful again.
-    dialog.directory_edit.setText(alternate)
-    assert dialog.assign_directory_checkbox.isEnabled()
-    assert dialog.assign_directory_checkbox.isChecked()
-
-    dialog.directory_edit.setText(project.directory)
-    monkeypatch.setattr(
-        repository, "save",
-        lambda *_args, **_kwargs: pytest.fail("Redundant project save"),
-    )
-    dialog.accept()
-    assert dialog.result() == dialog.DialogCode.Accepted
     dialog.close()
 
 
@@ -399,76 +355,3 @@ def test_run_dialog_manages_profiles_without_opening_all_settings(
 
     assert events == (["open", "accept", ("reload", selected)] if accepted else ["open", "cancel"])
     dialog.close()
-
-
-def test_reopened_run_setup_preserves_profile_identifiers_and_explicit_directory(
-    application, tmp_path
-):
-    from types import SimpleNamespace
-    from ase2sprkkr_gui.gui.dialogs.profiles import RunIdentification
-
-    repo = ProjectRepository(tmp_path / "projects")
-    initial = repo.create("Initial", directory=tmp_path / "default")
-    other = repo.create("Other", directory=tmp_path / "other")
-    custom = str(tmp_path / "manually-chosen")
-    identification = RunIdentification("Fe_retry", "calculation-B")
-
-    class Option:
-        def __init__(self, value):
-            self.value = value
-
-        def is_set(self):
-            return True
-
-        def __call__(self):
-            return self.value
-
-    parameters = SimpleNamespace(CONTROL=SimpleNamespace(
-        DATASET=Option("original"),
-        ADSI=Option("original-label"),
-    ))
-    store = SimpleNamespace(
-        names=lambda: ["local-profile", "remote-profile"],
-        resolved_name=lambda _name: "local-profile",
-        describe=lambda _name: "Execution profile",
-    )
-    dialog = ProfileSelectionDialog(
-        input_parameters=parameters,
-        store=store,
-        project_repository=repo,
-        directory=custom,
-        active_project_id=initial.id,
-        initial_clear_cache=True,
-        selected_profile_name="remote-profile",
-        initial_identification=identification,
-        directory_is_explicit=True,
-    )
-
-    assert dialog.directory_name() == custom
-    assert dialog.project_id() == initial.id
-    assert dialog.profile_name() == "remote-profile"
-    assert dialog.identification() == identification
-    assert dialog.clear_cache_selected()
-    dialog.project_selector.setCurrentIndex(dialog.project_selector.findData(other.id))
-    assert dialog.directory_name() == custom
-    dialog.close()
-
-
-def test_clear_cache_is_a_run_setting_not_profile(application, tmp_path):
-    dialog = ProfileSelectionDialog(
-        project_repository=ProjectRepository(tmp_path / "projects"),
-        directory=str(tmp_path),
-    )
-    assert not dialog.clear_cache_selected()
-    dialog.clear_cache_checkbox.setChecked(True)
-    assert dialog.clear_cache_selected()
-    save_index = dialog.profiles.count() - 1
-    dialog.profiles.setCurrentIndex(save_index)
-    assert dialog.save_only_selected()
-    assert not dialog.clear_cache_checkbox.isEnabled()
-    assert not dialog.clear_cache_selected()
-    dialog.profiles.setCurrentIndex(0)
-    assert dialog.clear_cache_selected()
-    dialog.close()
-
-

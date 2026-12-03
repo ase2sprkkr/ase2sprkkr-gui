@@ -38,13 +38,13 @@ def test_xas_info_tab_uses_native_progress_and_completion(total):
         from ase2sprkkr_gui.gui.application.saved_output import SavedOutput
         from ase2sprkkr_gui.gui.dialogs.run_results import CompletedResultWindow
         parameters = SimpleNamespace(ENERGY=SimpleNamespace(NE=lambda: total))
-        result = SimpleNamespace(task_name="XAS", input_parameters=parameters,
-                                 output_values={}, result_values={})
-        replay = CompletedResultWindow(result, saved_output=SavedOutput(text=source))
-        assert replay._info_page.progress.maximum() == total
-        assert replay._info_page.progress.value() == page.progress.value()
-        assert replay._info_page.last_info.text() == page.last_info.text()
-        replay.close()
+        result = SimpleNamespace(task_name="XAS", input_parameters=parameters, output_values={}, result_values={})
+        reopened = CompletedResultWindow(result, saved_output=SavedOutput(text=source))
+        assert not reopened._info_page.progress.isHidden()
+        assert reopened._info_page.progress.maximum() == total
+        assert reopened._info_page.progress.value() == page.progress.value()
+        assert reopened._info_page.last_info.text() == page.last_info.text()
+        reopened.close()
     else:
         assert page.progress.isHidden()
     assert "Core shell: n=2, l=1, atom type 1" in page.events.toPlainText()

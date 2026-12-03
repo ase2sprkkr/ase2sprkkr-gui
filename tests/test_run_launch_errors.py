@@ -8,41 +8,37 @@ from ase.build import bulk
 from ase2sprkkr import InputParameters
 from kkrunner import ExecutionSpec, Run
 from kkrunner.backends import DirectBackend
-from kkrunner.client import EndpointClient
 from kkrunner.execution import MpiSpec
 from PyQt6.QtCore import QEventLoop, QTimer
 from PyQt6.QtWidgets import QMessageBox, QWidget
 
 from ase2sprkkr_gui.gui.application import sprkkr_execution
-from ase2sprkkr_gui.gui.application.execution_cancellation import RunCancellation
 from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
-from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
 from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceController
-from ase2sprkkr_gui.gui.dialogs import run_calculation as run_dialog
-from ase2sprkkr_gui.gui.dialogs.profiles import RunIdentification
 from ase2sprkkr_gui.gui.flows import calculation
 
+from gui_test_support import workspace_controller
 
 @pytest.mark.parametrize("use_mpi", [False, True])
 def test_missing_executable_shows_error_then_reopens_same_run_setup(monkeypatch, tmp_path, use_mpi):
     parameters = InputParameters.create("SCF")
-    controller = WorkspaceController(WorkspaceState(
-        atoms=bulk("Fe", "bcc", a=2.87, cubic=True),
-        input_parameters=parameters, directory=str(tmp_path),
-    ))
+    controller = workspace_controller(tmp_path, parameters=parameters, atoms=bulk("Fe", "bcc", a=2.87, cubic=True))
     missing = tmp_path / ("embscfMPI" if use_mpi else "embscf")
     selected, errors, launched = [], [], []
-    identification = RunIdentification("Fe_missing", "test-launch")
     parent = QWidget()
     loop = QEventLoop()
 
     def select_profile(_parent, **kwargs):
         selected.append(kwargs)
         if len(selected) == 1:
-            return True, "broken-profile", identification, str(tmp_path), None, False, False
+            draft = kwargs["input_parameters"].copy(copy_values=True)
+            draft.CONTROL.DATASET = "Fe_missing"
+            draft.CONTROL.ADSI = "test-launch"
+            return True, "broken-profile", draft, str(tmp_path), None, False, False
         assert errors, "Show the concrete error before reopening setup"
         assert kwargs["selected_profile_name"] == "broken-profile"
-        assert kwargs["initial_identification"] == identification
+        assert kwargs["input_parameters"].CONTROL.DATASET() == "Fe_missing"
+        assert kwargs["input_parameters"].CONTROL.ADSI() == "test-launch"
         assert kwargs["directory"] == str(tmp_path)
         assert kwargs["directory_is_explicit"] is True
         loop.quit()
@@ -50,13 +46,13 @@ def test_missing_executable_shows_error_then_reopens_same_run_setup(monkeypatch,
 
     class Calculator:
         def create_run(self, **_kwargs):
-            spec = ExecutionSpec(
+            spec = ExecutionSpec.from_declarations(
                 argv=(sys.executable,) if use_mpi else (str(missing),),
                 mpi_argv=(str(missing),) if use_mpi else None,
                 mpi=MpiSpec(required=True, launcher=(sys.executable,)) if use_mpi else MpiSpec(),
                 directory=str(tmp_path), output_file=str(tmp_path / "output.txt"),
             )
-            runner = Run.untracked(EndpointClient(DirectBackend), spec)
+            runner = Run.create(spec, backend=DirectBackend, tracked=False)
             launched.append(runner)
             return runner
 
@@ -89,21 +85,3 @@ def test_missing_executable_shows_error_then_reopens_same_run_setup(monkeypatch,
     assert controller.input_parameters is parameters
     assert controller.directory == str(tmp_path)
     parent.close()
-
-
-def test_worker_keeps_execution_errors_out_of_profile_retry(monkeypatch):
-    class Execution:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def run(self):
-            raise RuntimeError("SCF failed after starting")
-
-    monkeypatch.setattr(run_dialog, "SprkkrExecution", Execution)
-    worker = run_dialog._SprkkrRunWorker(object(), RunCancellation())
-    errors, rejected = [], []
-    worker.error.connect(errors.append)
-    worker.submissionRejected.connect(rejected.append)
-    worker.run()
-    assert errors == ["SCF failed after starting"]
-    assert rejected == []

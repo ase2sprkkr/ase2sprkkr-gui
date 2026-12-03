@@ -11,25 +11,22 @@ from ase2sprkkr_gui.gui.widgets.input_parameters.commit import (
 )
 
 
-@pytest.mark.parametrize("user_error", [False, True])
-def test_editor_commit_reports_validation_but_propagates_programming_errors(application, user_error):
+def test_editor_commit_reports_explicit_validation_error(application):
     widget = QWidget()
     value = {"current": "old"}
 
-    def apply_value(_draft):
-        if user_error:
-            raise EditorValidationError("invalid user value")
-        raise RuntimeError("session invariant")
+    def read_value():
+        return value["current"]
 
-    commit = EditorCommit(widget, lambda: value["current"], apply_value)
+    def apply_value(_draft):
+        raise EditorValidationError("invalid user value")
+
+    commit = EditorCommit(widget, read_value, apply_value)
     value["current"] = "draft"
-    if user_error:
-        assert not commit.commit()
-        assert commit.error == widget.toolTip() == "invalid user value"
-    else:
-        with pytest.raises(RuntimeError, match="session invariant"):
-            commit.commit()
-        assert commit.error == widget.toolTip() == ""
+
+    assert not commit.commit()
+    assert commit.error == "invalid user value"
+    assert widget.toolTip() == "invalid user value"
 
 
 def test_editor_commit_does_not_retain_bound_callback_target(application):

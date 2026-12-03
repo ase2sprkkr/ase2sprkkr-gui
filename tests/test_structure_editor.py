@@ -3,27 +3,16 @@ from __future__ import annotations
 
 import pytest
 
-import os
 
 import numpy as np
 from ase import Atoms
-from PyQt6.QtWidgets import QApplication
 
 from ase2sprkkr.sprkkr.sprkkr_atoms import SPRKKRAtoms
+from gui_test_support import equivalent_iron_sites as _atoms
+
 from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceController
 from ase2sprkkr_gui.gui.dialogs.structures import structure_editor as editor_module
 from ase2sprkkr_gui.gui.flows import structures as structure_flows
-
-
-def _atoms():
-    atoms = Atoms(
-        "Fe2", scaled_positions=((0, 0, 0), (0.5, 0.5, 0.5)),
-        cell=np.eye(3), pbc=True,
-    )
-    atoms.set_array("spacegroup_kinds", np.array([0, 0]))
-    atoms.set_array("labels", np.array(["a.1", "a.2"], dtype=object))
-    atoms.info["occupancy"] = {"0": {"Fe": 1.0}}
-    return atoms
 
 
 def _cluster():
@@ -37,14 +26,14 @@ def _cluster():
 
 
 def _dialog(atoms=None, **kwargs):
-    _app = QApplication.instance() or QApplication([])
     return editor_module.StructureEditorDialog(
         _atoms() if atoms is None else atoms, **kwargs
     )
 
 
-def test_overview_first_and_advanced_removed_with_shared_preview():
-    dialog = _dialog()
+def test_noop_and_cancel_do_not_modify_source():
+    source = _atoms()
+    dialog = _dialog(source)
     assert dialog.windowTitle() == "Structure Editor"
     assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
         "Overview", "Sites", "Lattice", "Transform"
@@ -52,30 +41,14 @@ def test_overview_first_and_advanced_removed_with_shared_preview():
     assert dialog.tabs.currentIndex() == 0
     assert dialog.overview.site_table.rowCount() == 2
     assert not dialog.tabs.tabIcon(0).isNull()
+    symmetry = dialog.overview.symmetry.text()
+    assert "Space group:" in symmetry and "Im-3m (No. 229)" in symmetry
+    assert "Hall symbol:" in symmetry and "?" not in symmetry
     dialog.tabs.setCurrentIndex(3)
     assert not dialog.derived_group.isHidden()
     assert not dialog.build_surface_button.isEnabled()
     assert not dialog.build_2d_button.isEnabled()
     assert not dialog.embedding_button.isEnabled()
-    dialog.close()
-
-
-def test_editor_page_hints_follow_selected_page():
-    dialog = _dialog(_cluster())
-    dialog.tabs.setCurrentWidget(dialog._sites_page)
-    assert "host sites and occupations" in dialog.footer_hint.text()
-    dialog.tabs.setCurrentWidget(dialog._lattice_page)
-    assert "HOST POTENTIAL lattice" in dialog.footer_hint.text()
-    dialog.tabs.setCurrentWidget(dialog._embedded_page)
-    assert "Select a repeated host cell" in dialog.footer_hint.text()
-    dialog.tabs.setCurrentWidget(dialog.overview)
-    assert dialog.footer_hint.text() == ""
-    dialog.close()
-
-
-def test_noop_and_cancel_do_not_modify_source():
-    source = _atoms()
-    dialog = _dialog(source)
     dialog._on_ok()
     assert dialog._result is None
     dialog.close()
@@ -87,32 +60,19 @@ def test_noop_and_cancel_do_not_modify_source():
     np.testing.assert_array_equal(source.get_array("spacegroup_kinds"), [0, 0])
 
 
-def test_site_and_lattice_edits_commit_together():
-    source = _atoms()
-    dialog = _dialog(source)
-    dialog._letter_widgets[0].break_btn.click()
-    dialog.tabs.setCurrentIndex(2)
-    dialog.lattice_spinboxes[0][0].setValue(2.0)
-    dialog._on_ok()
-    result = dialog._result
-    assert result is not None and result is not source
-    np.testing.assert_allclose(result.cell[0, 0], 2.0)
-    np.testing.assert_array_equal(result.get_array("spacegroup_kinds"), [0, 1])
-    np.testing.assert_allclose(source.cell[0, 0], 1.0)
-    dialog.close()
-
-
 def test_transform_uses_staged_edit_and_no_early_publication(monkeypatch):
     source = _atoms()
     seen = []
     def scale(candidate, *, parent=None):
         seen.append(candidate)
         np.testing.assert_allclose(candidate.cell[0, 0], 2.0)
+        np.testing.assert_array_equal(candidate.get_array("spacegroup_kinds"), [0, 1])
         out = candidate.copy()
         out.set_cell([3, 1, 1], scale_atoms=True)
         return out
     monkeypatch.setattr(editor_module, "scale_atoms", scale)
     dialog = _dialog(source)
+    dialog._letter_widgets[0].break_btn.click()
     dialog.lattice_spinboxes[0][0].setValue(2.0)
     monkeypatch.setattr(editor_module, "scale_atoms", lambda atoms, parent=None: None)
     dialog.scale_button.click()
@@ -124,29 +84,8 @@ def test_transform_uses_staged_edit_and_no_early_publication(monkeypatch):
     np.testing.assert_allclose(source.cell[0, 0], 1.0)
     dialog._on_ok()
     np.testing.assert_allclose(dialog._result.cell[0, 0], 3.0)
-    dialog.close()
-
-
-def test_embedded_page_edits_host_and_hides_shared_preview():
-    atoms = _cluster()
-    dialog = _dialog(atoms, allow_build_embedding=True)
-    assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
-        "Overview", "Embedded", "Sites", "Lattice", "Transform"
-    ]
-    assert dialog.tabs.currentIndex() == 0
-    assert dialog.scroll.isEnabled()
-    assert dialog.lattice_spinboxes[0][0].isEnabled()
-    assert dialog.scale_button.isEnabled()
-    assert dialog.repeat_button.isEnabled()
-    assert not dialog.rotate_button.isEnabled()
-    assert all(not row.break_btn.isEnabled() for row in dialog._letter_widgets)
-    assert dialog._embedded_editor is not None
-    dialog.tabs.setCurrentIndex(1)
-    assert dialog.preview_stack.isHidden()
-    dialog.tabs.setCurrentIndex(0)
-    assert not dialog.preview_stack.isHidden()
-    assert dialog.preview_stack.currentWidget() is dialog._overview_previews
-    assert dialog._shared_preview.isHidden()
+    np.testing.assert_array_equal(dialog._result.get_array("spacegroup_kinds"), [0, 1])
+    np.testing.assert_array_equal(source.get_array("spacegroup_kinds"), [0, 0])
     dialog.close()
 
 
@@ -156,7 +95,7 @@ def test_discard_cluster_preserves_native_host_and_checks_later_edits(monkeypatc
 
     cluster = _cluster()
     host = Potential.from_atoms(cluster.embedding_host)
-    host.SCF_INFO.SCFSTATUS = "CONVERGED"
+    host.atoms.sprkkr_scf["SCFSTATUS"] = "CONVERGED"
     cluster.embedding_host = host
     dialog = _dialog(cluster)
     monkeypatch.setattr(editor_module.QMessageBox, "question",
@@ -173,7 +112,7 @@ def test_discard_cluster_preserves_native_host_and_checks_later_edits(monkeypatc
     assert dialog._result is None
     assert "sprkkr_embedding" in cluster.arrays
     assert cluster.embedding_host is host
-    assert host.SCF_INFO.SCFSTATUS() == "CONVERGED"
+    assert host.atoms.sprkkr_scf["SCFSTATUS"] == "CONVERGED"
     if edit == "before":
         np.testing.assert_allclose(dialog._working_atoms.cell[0, 0], 3.5)
         np.testing.assert_allclose(host.atoms.cell[0, 0], 2.0)
@@ -194,40 +133,44 @@ def test_discard_cluster_preserves_native_host_and_checks_later_edits(monkeypatc
     else:
         assert dialog._result is host.atoms
         assert dialog._result.potential is host
-    assert host.SCF_INFO.SCFSTATUS() == "CONVERGED"
+    assert host.atoms.sprkkr_scf["SCFSTATUS"] == "CONVERGED"
     dialog.close()
 
 
-def test_incomplete_cluster_field_allows_navigation_but_blocks_final_apply(monkeypatch):
-    dialog = _dialog(_cluster())
-    dialog.tabs.setCurrentWidget(dialog._embedded_page)
-    embedded = dialog._embedded_editor
-    monkeypatch.setattr(embedded, "_unfinished_numbers", lambda: [object()])
-    monkeypatch.setattr(
-        dialog, "_confirm_close_changes",
-        lambda: (_ for _ in ()).throw(AssertionError("navigation must not prompt")),
-    )
-    dialog.tabs.setCurrentWidget(dialog.overview)
-    assert dialog.tabs.currentWidget() is dialog.overview
-    assert dialog._embedded_editor is embedded
-    dialog.tabs.setCurrentWidget(dialog._embedded_page)
-    assert dialog._embedded_editor is embedded
-    warnings = []
-    monkeypatch.setattr(
-        editor_module.QMessageBox, "warning",
-        lambda _parent, title, message, *_args, **_kwargs:
-            warnings.append((title, message)),
-    )
-    dialog._on_ok()
-    assert dialog._result is None
-    assert any("Incomplete Cluster Edit" == title for title, _ in warnings)
-    assert dialog._embedded_editor is embedded
-    editor_module.QDialog.reject(dialog)
-
-
-def test_embedded_host_preview_tracks_lattice_and_preserves_undo(monkeypatch):
+def test_embedded_navigation_host_preview_and_undo(monkeypatch):
     cluster = _cluster()
-    dialog = _dialog(cluster)
+    dialog = _dialog(cluster, allow_build_embedding=True)
+    assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == [
+        "Overview", "Embedded", "Sites", "Lattice", "Transform"
+    ]
+    assert dialog.tabs.currentIndex() == 0
+    assert dialog.scroll.isEnabled()
+    assert dialog.lattice_spinboxes[0][0].isEnabled()
+    assert dialog.scale_button.isEnabled()
+    assert dialog.repeat_button.isEnabled()
+    assert not dialog.rotate_button.isEnabled()
+    assert "mapping" in dialog.rotate_button.toolTip()
+    assert all(not row.break_btn.isEnabled() for row in dialog._letter_widgets)
+    assert dialog._embedded_editor is not None
+    overview = dialog.overview
+    assert "Type:" in overview.main.text()
+    assert "Cell (Å):" in overview.host_facts.text()
+    assert "Cell (Å):" not in overview.symmetry.text()
+    assert "Cluster symmetry:" in overview.symmetry.text()
+    assert "Space group:" in overview.host_facts.text()
+    dialog.tabs.setCurrentWidget(dialog._sites_page)
+    assert "host sites and occupations" in dialog.footer_hint.text()
+    dialog.tabs.setCurrentWidget(dialog._lattice_page)
+    assert "HOST POTENTIAL lattice" in dialog.footer_hint.text()
+    dialog.tabs.setCurrentIndex(1)
+    assert "Select a repeated host cell" in dialog.footer_hint.text()
+    assert dialog.preview_stack.isHidden()
+    dialog.tabs.setCurrentIndex(0)
+    assert not dialog.preview_stack.isHidden()
+    assert dialog.preview_stack.currentWidget() is dialog._overview_previews
+    assert dialog._shared_preview.isHidden()
+    assert dialog.footer_hint.text() == ""
+
     widget = dialog._embedded_editor
     initial_host = widget.draft.host
     saved_undo = widget.undo_stack
@@ -251,9 +194,7 @@ def test_embedded_host_preview_tracks_lattice_and_preserves_undo(monkeypatch):
     dialog.tabs.setCurrentWidget(dialog._lattice_page)
     dialog.lattice_spinboxes[0][0].setValue(4.0)
     dialog.tabs.setCurrentWidget(dialog._embedded_page)
-    assert dialog._embedded_editor is widget
-    assert widget.undo_stack is saved_undo
-    assert saved_undo.index() == index
+    assert dialog._embedded_editor is widget and saved_undo.index() == index
     assert widget.draft.center == saved_center
     assert widget.draft.host is initial_host
     assert widget.draft.geometry_host is not initial_host
@@ -270,6 +211,29 @@ def test_embedded_host_preview_tracks_lattice_and_preserves_undo(monkeypatch):
     dialog.tabs.setCurrentWidget(dialog._embedded_page)
     assert widget.draft.geometry_host is initial_host
     assert not dialog._has_unapplied_changes()
+
+    dialog._require_draft().sites[0].occupancies[0].symbol = "Ni"
+    dialog.tabs.setCurrentWidget(dialog._sites_page)
+    dialog.tabs.setCurrentWidget(dialog._embedded_page)
+    assert widget.draft.geometry_host is not initial_host
+    site = next(s for s in widget._site_rows if s.original_site == 0)
+    assert "Ni" in widget.sites.item(widget._site_rows.index(site), 1).text()
+    assert initial_host[0].symbol == "Fe"
+    monkeypatch.setattr(widget, "_unfinished_numbers", lambda: [object()])
+    dialog.tabs.setCurrentWidget(dialog.overview)
+    assert dialog.tabs.currentWidget() is dialog.overview
+    dialog.tabs.setCurrentWidget(dialog._embedded_page)
+    assert dialog._embedded_editor is widget
+    warnings = []
+    monkeypatch.setattr(
+        editor_module.QMessageBox, "warning",
+        lambda _parent, title, message, *_args, **_kwargs:
+            warnings.append((title, message)),
+    )
+    dialog._on_ok()
+    assert dialog._result is None
+    assert any("Incomplete Cluster Edit" == title for title, _ in warnings)
+    assert dialog._embedded_editor is widget
     editor_module.QDialog.reject(dialog)
 
 
@@ -281,10 +245,19 @@ def test_embedded_live_edits_and_host_geometry_are_composed_at_final_apply():
     original = widget.draft.entries[site].displacement.copy()
     original_positions = cluster.positions.copy()
     original_host_cell = cluster.embedding_host.cell.copy()
+    from ase2sprkkr.sprkkr.embedding import host_atoms
+    old_host = host_atoms(cluster.embedding_host)
+    fractions = old_host.get_scaled_positions(wrap=False).copy()
     widget.draft.set_occupation([site], {"Fe": 1.0})
     dialog.tabs.setCurrentWidget(dialog._lattice_page)
-    dialog.lattice_spinboxes[0][0].setValue(4.0)
+    assert "HOST POTENTIAL" in dialog.footer_hint.text()
+    assert "Host potential" in dialog.lattice_group.title()
+    dialog.cell_parameter_spins["a"].setValue(4.0)
     candidate = dialog._candidate()
+    new_host = host_atoms(candidate.embedding_host)
+    np.testing.assert_allclose(new_host.get_scaled_positions(wrap=False), fractions, atol=1e-8)
+    assert not np.allclose(new_host.positions, old_host.positions)
+    assert not np.array_equal(candidate.positions, cluster.positions)
     assert candidate is not cluster
     assert candidate.embedding_host is not cluster.embedding_host
     assert widget.has_unapplied_changes()
@@ -320,21 +293,6 @@ def test_embedded_live_edits_and_host_geometry_are_composed_at_final_apply():
     np.testing.assert_allclose(cluster.positions, original_positions)
     np.testing.assert_array_equal(cluster.embedding_host.cell, original_host_cell)
     dialog.close()
-
-
-def test_embedded_preview_uses_uncommitted_host_occupations():
-    cluster = _cluster()
-    dialog = _dialog(cluster)
-    widget = dialog._embedded_editor
-    host = widget.draft.host
-    first = dialog._require_draft().sites[0]
-    first.occupancies[0].symbol = "Ni"
-    dialog.tabs.setCurrentWidget(dialog._embedded_page)
-    assert widget.draft.geometry_host is not host
-    site = next(s for s in widget._site_rows if s.original_site == 0)
-    assert "Ni" in widget.sites.item(widget._site_rows.index(site), 1).text()
-    assert host[0].symbol == "Fe"
-    editor_module.QDialog.reject(dialog)
 
 
 @pytest.mark.parametrize("window_close", [False, True])
@@ -386,13 +344,6 @@ def test_newly_built_embedded_structure_adds_and_selects_page():
     editor_module.QDialog.reject(dialog)
 
 
-def test_0d_transform_rejects_unknown_site_mapping():
-    dialog = _dialog(_cluster())
-    assert not dialog.rotate_button.isEnabled()
-    assert "mapping" in dialog.rotate_button.toolTip()
-    dialog.close()
-
-
 def test_guided_edit_commits_accepted_result_once(monkeypatch):
     controller = WorkspaceController()
     source = _atoms()
@@ -415,40 +366,6 @@ def test_guided_edit_commits_accepted_result_once(monkeypatch):
     assert controller.atoms is not source
 
 
-def test_overview_reports_hall_number_for_3d_and_left_right_bulk_for_2d():
-    from ase.build import bulk
-    from ase2sprkkr.sprkkr.build import semiinfinite_system
-    dialog = _dialog()
-    assert "Space group: Im-3m (No. 229)" in dialog.overview.symmetry.text()
-    assert "Hall symbol:" in dialog.overview.symmetry.text()
-    assert "?" not in dialog.overview.symmetry.text()
-    dialog.close()
-
-    slab = semiinfinite_system(bulk("Cu", "sc", a=2.0), (0, 0))
-    dialog = _dialog(slab)
-    assert not dialog.overview.bulk_boxes["left"][0].isHidden()
-    assert not dialog.overview.bulk_boxes["right"][0].isHidden()
-    left_text = dialog.overview.bulk_boxes["left"][1].text()
-    right_text = dialog.overview.bulk_boxes["right"][1].text()
-    assert "Space group:" in left_text
-    assert "Space group:" in right_text
-    assert "Hall symbol:" in left_text
-    assert "Hall symbol:" in right_text
-    dialog.close()
-
-
-
-def test_overview_distinguishes_host_and_cluster_facts():
-    dialog = _dialog(_cluster())
-    overview = dialog.overview
-    assert "Type:" in overview.main.text()
-    assert "Cell (Å):" in overview.host_facts.text()
-    assert "Cell (Å):" not in overview.symmetry.text()
-    assert "Cluster symmetry:" in overview.symmetry.text()
-    assert "Space group:" in overview.host_facts.text()
-    dialog.close()
-
-
 def test_edit_lengths_angles_preserves_fractional_coordinates():
     from ase2sprkkr_gui.physics.cell_parameters import lengths_and_angles
 
@@ -456,6 +373,11 @@ def test_edit_lengths_angles_preserves_fractional_coordinates():
     original = atoms.get_scaled_positions(wrap=False).copy()
     dialog = _dialog(atoms)
     dialog.tabs.setCurrentIndex(2)
+    before = dialog._require_draft().cell.copy()
+    dialog.lattice_spinboxes[0][0].setValue(0.0)
+    np.testing.assert_array_equal(dialog._require_draft().cell, before)
+    assert dialog.lattice_spinboxes[0][0].value() == 1.0
+    assert "zero length" in dialog.cell_parameter_error.text()
     dialog.cell_parameter_spins["a"].setValue(2.5)
     dialog.cell_parameter_spins["gamma"].setValue(106)
     result = dialog._candidate()
@@ -473,34 +395,6 @@ def test_edit_lengths_angles_preserves_fractional_coordinates():
     editor_module.QDialog.reject(dialog)
 
 
-def test_lattice_host_potential_label_and_cell_parameters_rebase_cluster():
-    from ase2sprkkr.sprkkr.embedding import host_atoms
-    from ase2sprkkr_gui.physics.cell_parameters import lengths_and_angles
-
-    cluster = _cluster()
-    old_host = host_atoms(cluster.embedding_host)
-    fractions = old_host.get_scaled_positions(wrap=False).copy()
-    dialog = _dialog(cluster)
-    dialog.tabs.setCurrentIndex(3)
-    assert "HOST POTENTIAL" in dialog.footer_hint.text()
-    assert "Host potential" in dialog.lattice_group.title()
-    dialog.cell_parameter_spins["a"].setValue(3.25)
-    candidate = dialog._candidate()
-    new_host = host_atoms(candidate.embedding_host)
-    np.testing.assert_allclose(
-        new_host.get_scaled_positions(wrap=False), fractions, atol=1e-8,
-    )
-    np.testing.assert_allclose(
-        lengths_and_angles(new_host.cell)[0], 3.25, atol=1e-5,
-    )
-    assert not np.allclose(new_host.positions, old_host.positions)
-    assert not np.array_equal(candidate.positions, cluster.positions)
-    np.testing.assert_allclose(
-        np.asarray(old_host.cell), np.diag([2, 2, 4]),
-    )
-    editor_module.QDialog.reject(dialog)
-
-
 def test_host_table_highlights_all_matching_cluster_atoms():
     host = Atoms(
         "Fe2", positions=[[0, 0, 0], [1, 1, 1]],
@@ -513,21 +407,34 @@ def test_host_table_highlights_all_matching_cluster_atoms():
             (1, (0, 0, 0), "Ni"),
         ],
     )
+    from ase2sprkkr_gui.gui.widgets.structures.editor_preview import host_site_cluster_indices
+    assert host_site_cluster_indices(cluster, -1) == ()
     dialog = _dialog(cluster)
     previews = dialog._overview_previews
     assert previews.splitter.count() == 2
-    assert dialog.overview.site_table.rowCount() == 3
+    overview = dialog.overview
+    def swatches():
+        return [overview.site_table.item(i, 2).background().color().name()
+                for i in range(overview.site_table.rowCount())]
+    assert previews.cluster_label.text() == "Embedded cluster"
+    assert not previews.host_page.isHidden()
+    assert swatches() == list(previews.cluster_preview._colors)
+    assert overview.site_table.rowCount() == 3
 
     # Cluster mode only highlights the selected atom.
     assert tuple(np.flatnonzero(previews.cluster_preview._widths > 1)) == (0,)
     dialog.overview.host_radio.setChecked(True)
     assert dialog.overview.site_table.rowCount() == 2
+    assert swatches() == list(previews.host_preview._colors)
+    overview.color_by.setCurrentIndex(1)
+    assert swatches() == list(previews.host_preview._colors)
     assert tuple(np.flatnonzero(previews.cluster_preview._widths > 1)) == (0, 1)
     assert not np.any(previews.host_preview._widths > 1)
 
     dialog.overview.site_table.setCurrentCell(1, 0)
     assert tuple(np.flatnonzero(previews.cluster_preview._widths > 1)) == (2,)
     dialog.overview.cluster_radio.setChecked(True)
+    assert swatches() == list(previews.cluster_preview._colors)
     dialog.overview.site_table.setCurrentCell(1, 0)
     assert tuple(np.flatnonzero(previews.cluster_preview._widths > 1)) == (1,)
     assert not np.any(previews.host_preview._widths > 1)
@@ -571,40 +478,6 @@ def test_info_color_by_species_switch_updates_table_and_preview():
     dialog.close()
 
 
-def test_cluster_host_color_legend_matches_both_previews():
-    dialog = _dialog(_cluster())
-    overview = dialog.overview
-    previews = dialog._overview_previews
-    table = overview.site_table
-
-    def swatches():
-        return [table.item(i, 2).background().color().name()
-                for i in range(table.rowCount())]
-
-    assert previews.cluster_label.text() == "Embedded cluster"
-    assert not previews.host_page.isHidden()
-    assert swatches() == list(previews.cluster_preview._colors)
-    overview.host_radio.setChecked(True)
-    assert swatches() == list(previews.host_preview._colors)
-    overview.color_by.setCurrentIndex(1)
-    assert swatches() == list(previews.host_preview._colors)
-    overview.cluster_radio.setChecked(True)
-    assert swatches() == list(previews.cluster_preview._colors)
-    dialog.close()
-
-
-def test_cannot_make_lattice_vector_zero():
-    dialog = _dialog()
-    before = dialog._require_draft().cell.copy()
-    # Initially the a vector is (1, 0, 0). The first component may not
-    # be changed to zero, because that would make the entire vector zero.
-    dialog.lattice_spinboxes[0][0].setValue(0.0)
-    np.testing.assert_array_equal(dialog._require_draft().cell, before)
-    assert dialog.lattice_spinboxes[0][0].value() == 1.0
-    assert "zero length" in dialog.cell_parameter_error.text()
-    dialog.close()
-
-
 def test_loaded_zero_vector_can_be_repaired_without_crashing():
     atoms = _atoms()
     atoms.set_cell([[1, 0, 0], [0, 1, 0], [0, 0, 0]])
@@ -615,5 +488,3 @@ def test_loaded_zero_vector_can_be_repaired_without_crashing():
     assert dialog.cell_parameter_group.isEnabled()
     assert not np.isclose(np.linalg.norm(dialog._require_draft().cell[2]), 0)
     editor_module.QDialog.reject(dialog)
-
-

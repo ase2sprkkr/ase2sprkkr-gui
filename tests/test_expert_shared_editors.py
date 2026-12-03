@@ -9,6 +9,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QDialog, QToolButton
 
 from ase2sprkkr_gui.gui.dialogs.expert_input import InputParametersDialog
+from ase2sprkkr_gui.gui.dialogs.guided_input import GuidedInputParametersDialog
 from ase2sprkkr_gui.gui.dialogs.input_file import InputFileEditor
 from ase2sprkkr_gui.gui.input_parameters.expert_fields import EXPERT_FIELDS
 from ase2sprkkr_gui.gui.input_parameters.energy import convert_energy, set_bound_energy
@@ -25,19 +26,18 @@ from ase2sprkkr_gui.gui.widgets.input_parameters.scalar import (
     TextEditor,
 )
 
+from gui_test_support import expert_row, install_grammar
 
 def scaling(dialog, name='SOC'):
-    tree = dialog.tree_editor.tree
-    item, = tree.findItems(name, Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive, 0)
-    return tree.itemWidget(item, 2), item
+    item, editor = expert_row(dialog, name)
+    return editor, item
 
 
 def backend_task(task):
     return 'bsfkk' if task == 'bsf' else task
 
 
-@pytest.mark.parametrize('task', ['scf', 'bsf'])
-@pytest.mark.parametrize('name', ['C', 'SOC'])
+@pytest.mark.parametrize("task, name", [("scf", "C"), ("bsf", "SOC")])
 def test_expert_scaling_uses_compact_inline_defaultdict_editor(application, task, name):
     parameters = InputParameters.create(backend_task(task))
     parameters.MODE[name].set({'def': .8, 2: .4})
@@ -45,6 +45,7 @@ def test_expert_scaling_uses_compact_inline_defaultdict_editor(application, task
     dialog = InputParametersDialog(parameters)
     control, item = scaling(dialog, name)
     assert isinstance(control, RealEditor)
+    assert isinstance(scaling(dialog, "SOC" if name == "C" else "C")[0], RealEditor)
     assert dialog.parameters().to_string(validate=False) == original
     assert control.value() == .8
     assert item.child(0).text(0) == '[2]'
@@ -66,17 +67,11 @@ def test_expert_scaling_uses_compact_inline_defaultdict_editor(application, task
     assert dialog.parameters().MODE[name](all_values=True) == {'def': .6, 3: .2}
     dialog.close()
 
-def test_expert_tree_refreshes_energy_bound_dependencies_from_session(application):
+def test_expert_energy_edit_is_atomic_and_refreshes_external_changes(application, monkeypatch):
     parameters = InputParameters.create("dos")
     parameters.ENERGY.EMIN.set(0.5)
     dialog = InputParametersDialog(parameters)
-    item, = dialog.tree_editor.tree.findItems(
-        "EMIN / EMINEV",
-        Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
-        0,
-    )
-    editor = dialog.tree_editor.tree.itemWidget(item, 2)
-
+    _, editor = expert_row(dialog, "EMIN / EMINEV")
     def change_bound(candidate):
         set_bound_energy(candidate, "EMIN", -5.0, "eV", True)
 
@@ -93,6 +88,22 @@ def test_expert_tree_refreshes_energy_bound_dependencies_from_session(applicatio
     )
     assert dialog.parameters().ENERGY.EMIN() is None
     assert dialog.parameters().ENERGY.EMINEV() == pytest.approx(-5.0)
+    dialog.session.undo_stack.undo()
+    application.processEvents()
+    from ase2sprkkr_gui.gui.input_parameters.bindings import values_equal
+    from ase2sprkkr_gui.gui.widgets.input_parameters import common as common_editors
+    before = dialog.parameters().as_dict(only_changed=False, generated=False, copy=True)
+    count = dialog.session.undo_stack.count()
+    def fail_after_first_write(parameters, *_args):
+        parameters.ENERGY.EMIN.set(123.0)
+        raise RuntimeError("paired option failed")
+    with monkeypatch.context() as patch:
+        patch.setattr(common_editors, "set_bound_energy", fail_after_first_write)
+        editor.number.setValue(editor.number.value() + 1.0)
+        assert not editor.commit()
+    assert values_equal(dialog.parameters().as_dict(only_changed=False, generated=False, copy=True), before)
+    assert dialog.session.undo_stack.count() == count
+
     dialog.close()
 
 
@@ -101,12 +112,7 @@ def test_expert_tree_refreshes_plugin_changed_energy_mesh_rows(application):
     tree = dialog.tree_editor.tree
     mesh_editors = {}
     for name in ("NE", "GRID"):
-        item, = tree.findItems(
-            name,
-            Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
-            0,
-        )
-        mesh_editors[name] = tree.itemWidget(item, 2)
+        _, mesh_editors[name] = expert_row(dialog, name)
         assert isinstance(mesh_editors[name], TextEditor)
 
     dialog.session.set_value(("ENERGY", "NE"), [41])
@@ -118,44 +124,9 @@ def test_expert_tree_refreshes_plugin_changed_energy_mesh_rows(application):
     assert list(dialog.parameters().ENERGY.GRID()) == ["5", "5"]
     refreshed_editors = {}
     for name in ("NE", "GRID"):
-        item, = tree.findItems(
-            name,
-            Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
-            0,
-        )
-        refreshed_editors[name] = tree.itemWidget(item, 2)
+        _, refreshed_editors[name] = expert_row(dialog, name)
     assert refreshed_editors["NE"].text().count("41") == 2
     assert refreshed_editors["GRID"].text().count("5") == 2
-    dialog.close()
-
-
-def test_expert_sequence_children_use_the_shared_editor_registry(application, monkeypatch):
-    parameters = InputParameters.create("scf")
-    option = parameters.SCF.NITER
-    sequence_type = Sequence(
-        Integer(), Real(), Keyword("A", "B"),
-        names=("count", "energy", "mode"),
-    )
-    monkeypatch.setattr(option._definition, "type", sequence_type)
-    monkeypatch.setattr(option._definition, "grammar_type", sequence_type)
-    option.set(sequence_type.convert([3, 2.5, "A"]))
-    dialog = InputParametersDialog(parameters)
-    tree = dialog.tree_editor.tree
-    item = next(
-        candidate
-        for candidate in tree.findItems(
-            "NITER",
-            Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
-            0,
-        )
-        if candidate.text(1) == str(sequence_type)
-    )
-
-    assert isinstance(tree.itemWidget(item.child(0), 2), IntegerEditor)
-    assert isinstance(tree.itemWidget(item.child(1), 2), RealEditor)
-    assert isinstance(tree.itemWidget(item.child(2), 2), KeywordEditor)
-    tree.itemWidget(item.child(1), 2).setValue(7.25)
-    assert dialog.session.value(("SCF", "NITER")).energy == 7.25
     dialog.close()
 
 
@@ -163,8 +134,7 @@ def test_incomplete_fixed_array_is_presentation_draft_only(application, monkeypa
     parameters = InputParameters.create("scf")
     option = parameters.TAU.CLURAD
     fixed_array = Array(Real(), length=3)
-    monkeypatch.setattr(option._definition, "type", fixed_array)
-    monkeypatch.setattr(option._definition, "grammar_type", fixed_array)
+    install_grammar(monkeypatch, option, fixed_array)
     dialog = InputParametersDialog(parameters)
     path = ("TAU", "CLURAD")
     item = dialog.tree_editor.option_item(path)
@@ -202,114 +172,104 @@ def test_incomplete_fixed_array_is_presentation_draft_only(application, monkeypa
     ]
     dialog.close()
 
-def test_modal_scaling_add_and_remove_refreshes_its_rows(application):
-    parameters = InputParameters.create('scf')
-    modal = ExpertFieldEditorDialog(
-        parameters,
-        ('MODE', 'SOC'),
-        EXPERT_FIELDS[('MODE', 'SOC')],
-    )
-    control = modal.editor
-    assert isinstance(control, RelativisticScalingEditor)
-    assert control._keys == ['def']
-
-    control.type_index.setValue(1)
-    control.add_button.click()
-    assert control._keys == ['def', 1]
-    assert control.table.currentRow() == 1
-    assert modal.value == {'def': 1., 1: 1.}
-
-    row_remove = control.table.cellWidget(1, control._value_columns)
-    assert isinstance(row_remove, QToolButton)
-    assert row_remove.toolTip() == 'Remove type 1'
-    row_remove.click()
-    assert control._keys == ['def']
-    assert control.table.rowCount() == 1
-    assert modal.value == {'def': 1.}
-    modal.close()
-
-
-def test_invalid_modal_scaling_stays_isolated(application, monkeypatch):
-    dialog = InputParametersDialog(InputParameters.create('scf'))
-    control, item = scaling(dialog)
-    assert isinstance(control, RealEditor)
-
-    def reject_invalid(modal):
-        assert isinstance(modal.editor, RelativisticScalingEditor)
-        modal.editor.table.item(0, 0).setData(Qt.ItemDataRole.EditRole, 'bad')
-        modal._accept_if_valid()
-        assert modal.result() != QDialog.DialogCode.Accepted
-        assert not modal.error_label.isHidden()
-        return QDialog.DialogCode.Rejected
-
-    monkeypatch.setattr(ExpertFieldEditorDialog, 'exec', reject_invalid)
-    dialog.tree_editor.tree.itemWidget(item, 3).click()
-    assert dialog.parameters().MODE.SOC(all_values=True) == {'def': 1.}
-    dialog.close()
-
-
-def test_text_editor_rebuilds_tree_and_rebinds_scaling(application, monkeypatch):
-    dialog = InputParametersDialog(InputParameters.create('scf'))
-
-    before = dialog.parameters().to_string(validate=False)
+@pytest.mark.parametrize("guided", [False, True])
+def test_text_editor_is_one_undoable_change_and_rebinds_controls(application, monkeypatch, guided):
+    parameters = InputParameters.create("scf")
+    dialog = GuidedInputParametersDialog("scf", parameters) if guided else InputParametersDialog(parameters)
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert isinstance(dialog.parameters(), InputParameters)
+    button = dialog.edit_input_button if guided else dialog.edit_input_btn
+    stack = dialog.session.undo_stack
+    before = dialog.session.working_parameters.to_string(validate=False)
+    target, method = (dialog, "_commit_pending") if guided else (dialog.tree_editor, "commit_pending")
+    calls = []
+    with monkeypatch.context() as patch:
+        patch.setattr(target, method, lambda: calls.append("commit") or False)
+        patch.setattr(InputFileEditor, "exec", lambda *_: pytest.fail("Uncommitted input must not open"))
+        button.click()
+    assert calls == ["commit"]
+    original_commit = getattr(target, method)
+    def commit():
+        calls.append("commit")
+        return original_commit()
+    monkeypatch.setattr(target, method, commit)
 
     def cancel(editor):
+        assert calls == ["commit", "commit"]
+        assert editor.parent() is dialog
         editor.editor.setPlainText("not an input file")
         editor.reject()
-        return QDialog.DialogCode.Rejected
+        assert editor.parameters is None
+        return editor.result()
 
     monkeypatch.setattr(InputFileEditor, "exec", cancel)
-    dialog.edit_input_btn.click()
-    assert dialog.parameters().to_string(validate=False) == before
-    assert isinstance(scaling(dialog)[0], RealEditor)
+    button.click()
+    assert dialog.session.working_parameters.to_string(validate=False) == before
+    assert stack.count() == 0 and not dialog.session.is_modified()
+    if not guided:
+        control, item = scaling(dialog)
+        assert isinstance(control, RealEditor)
+        def reject_invalid(modal):
+            control = modal.editor
+            assert isinstance(control, RelativisticScalingEditor)
+            assert control._keys == ['def']
+
+            control.type_index.setValue(1)
+            control.add_button.click()
+            assert control._keys == ['def', 1]
+            assert control.table.currentRow() == 1
+            assert modal.value == {'def': 1., 1: 1.}
+
+            row_remove = control.table.cellWidget(1, control._value_columns)
+            assert isinstance(row_remove, QToolButton)
+            assert row_remove.toolTip() == 'Remove type 1'
+            row_remove.click()
+            assert control._keys == ['def']
+            assert control.table.rowCount() == 1
+            assert modal.value == {'def': 1.}
+            modal.editor.table.item(0, 0).setData(Qt.ItemDataRole.EditRole, 'bad')
+            modal._accept_if_valid()
+            assert modal.result() != QDialog.DialogCode.Accepted
+            assert not modal.error_label.isHidden()
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(ExpertFieldEditorDialog, 'exec', reject_invalid)
+        dialog.tree_editor.tree.itemWidget(item, 3).click()
+        assert dialog.parameters().MODE.SOC(all_values=True) == {'def': 1.}
+        assert stack.count() == 0 and not dialog.session.is_modified()
 
     def edit(editor):
-        editor.editor.setPlainText(editor.editor.toPlainText().replace('NITER=200', 'NITER=135')
-                                  + '\nMODE SOC=0.7 SOC2=0.4\n')
+        assert calls == ["commit"] * 3
+        source = editor.editor.toPlainText().replace("NITER=200", "NITER=135").replace("NKTAB=250", "NKTAB=500")
+        if not guided:
+            source += '\nMODE SOC=0.7 SOC2=0.4\n'
+        editor.editor.setPlainText(source)
         editor.accept()
         assert editor.parameters is not None, editor.error_label.text()
-        return QDialog.DialogCode.Accepted
+        return editor.result()
 
-    monkeypatch.setattr(InputFileEditor, 'exec', edit)
-    dialog.edit_input_btn.click()
-    assert dialog.parameters().SCF.NITER() == 135
-    control, item = scaling(dialog)
-    assert isinstance(control, RealEditor)
-    assert control.value() == .7
-    assert item.childCount() == 2
-    child = dialog.tree_editor.tree.itemWidget(item.child(0), 2)
-    assert child.value() == .4
-    child.setValue(.3)
-    assert dialog.parameters().MODE.SOC(all_values=True) == {'def': .7, 2: .3}
-    dialog.close()
-
-
-def test_expert_modal_scaling_uses_shared_orbital_table(application, monkeypatch):
-    parameters = InputParameters.create('scf')
-    definition = parameters.MODE.SOC._definition
-    monkeypatch.setattr(definition, 'type', SetOf(float, min_length=1))
-    monkeypatch.setattr(definition, 'default_value', np.array([1.]))
-    parameters.MODE.SOC.set({'def': [1.], 2: [.8, .7, .6]})
-    dialog = InputParametersDialog(parameters)
-    control, item = scaling(dialog)
-    assert isinstance(control, TextEditor)
-
-    def edit(modal):
-        full = modal.editor
-        assert isinstance(full, RelativisticScalingEditor)
-        assert full.orbital_resolved
-        assert [full.table.horizontalHeaderItem(i).text() for i in range(4)] == [
-            's', 'p', 'd', 'f',
-        ]
-        full.table.item(0, 0).setData(Qt.ItemDataRole.EditRole, .6)
-        full.table.item(1, 2).setData(Qt.ItemDataRole.EditRole, .3)
-        return QDialog.DialogCode.Accepted
-
-    monkeypatch.setattr(ExpertFieldEditorDialog, 'exec', edit)
-    dialog.tree_editor.tree.itemWidget(item, 3).click()
-    application.processEvents()
-    assert control.text() == '[0.6, 1.0, 1.0, 1.0]'
-    np.testing.assert_equal(dialog.parameters().MODE.SOC(all_values=True)[2], [.8, .7, .3, .6])
+    monkeypatch.setattr(InputFileEditor, "exec", edit)
+    button.click()
+    assert stack.count() == 1
+    command = stack.command(0)
+    assert command.text() == "Edit input file" and command.source_page == "input_file"
+    assert dialog.session.value(("SCF", "NITER")) == 135
+    assert dialog.session.value(("TAU", "NKTAB")) == 500
+    (dialog.undo_button.click if guided else stack.undo)()
+    assert not dialog.session.is_modified()
+    assert dialog.session.value(("SCF", "NITER")) == 200
+    (dialog.redo_button.click if guided else stack.redo)()
+    assert dialog.session.value(("SCF", "NITER")) == 135
+    if not guided:
+        control, item = scaling(dialog)
+        assert isinstance(control, RealEditor)
+        assert control.value() == .7 and item.childCount() == 2
+        child = dialog.tree_editor.tree.itemWidget(item.child(0), 2)
+        assert child.value() == .4
+        child.setValue(.3)
+        assert dialog.parameters().MODE.SOC(all_values=True) == {'def': .7, 2: .3}
+    dialog.accept()
+    assert dialog.result() == QDialog.DialogCode.Accepted
     dialog.close()
 
 
@@ -317,14 +277,12 @@ def test_expert_defaultdict_renders_default_on_parent_and_overrides_as_children(
     source = InputParameters.create('xas')
     source.MODE.MDIR.set({'def': [0., 0., 1.], 2: [1., 0., 0.]})
     dialog = InputParametersDialog(source)
+    dialog.resize(1000, 650)
+    dialog.show()
+    application.processEvents()
     tree = dialog.tree_editor.tree
-    item, = tree.findItems(
-        'MDIR',
-        Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
-        0,
-    )
+    item, parent_editor = expert_row(dialog, "MDIR")
     assert 'length 3' in item.text(1)
-    parent_editor = tree.itemWidget(item, 2)
     assert isinstance(parent_editor, TextEditor)
     assert parent_editor.text() == '[0.0, 0.0, 1.0]'
     assert item.childCount() == 3
@@ -361,9 +319,20 @@ def test_expert_defaultdict_renders_default_on_parent_and_overrides_as_children(
     append_editor = tree.itemWidget(append, 2)
     assert append_editor.placeholderText() == 'Add value…'
 
-    override_editor.setText('{.25,.5,.75}')
-    override_editor.editingFinished.emit()
+    tree.scrollToItem(item)
     application.processEvents()
+    override_editor.setFocus()
+    override_editor.selectAll()
+    QTest.keyClicks(override_editor, '{.25,.5,.75}')
+    application.processEvents()
+    section_rect = tree.visualItemRect(item.parent())
+    scrollbar = tree.verticalScrollBar()
+    position = scrollbar.value()
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton,
+                     pos=QPoint(100, section_rect.center().y()))
+    application.processEvents()
+    assert scrollbar.value() == position
+    assert item.child(1).text(0) == '[2]'
     np.testing.assert_allclose(dialog.parameters().MODE.MDIR(), [0., 0., 1.])
     np.testing.assert_allclose(dialog.parameters().MODE.MDIR(all_values=True)[2], [.25, .5, .75])
     assert [
@@ -420,7 +389,23 @@ def test_expert_defaultdict_renders_default_on_parent_and_overrides_as_children(
     dialog.session.undo_stack.redo()
     application.processEvents()
     assert 2 not in dialog.parameters().MODE.MDIR(all_values=True)
-    assert dialog.tree_editor.option_item(("MODE", "MDIR")).child(1).text(0) == "[3]"
+    item = dialog.tree_editor.option_item(("MODE", "MDIR"))
+    assert item.child(1).text(0) == "[3]"
+    tree.itemWidget(item.child(1), 3).click()
+    application.processEvents()
+    item = dialog.tree_editor.option_item(("MODE", "MDIR"))
+    append = item.child(item.childCount() - 1)
+    assert append.text(0) == "[1]" and append.childCount() == 3
+    components = [tree.itemWidget(append.child(i), 2) for i in range(3)]
+    assert all(isinstance(component, RealEditor) for component in components)
+    assert [component.value() for component in components] == [0., 0., 1.]
+    count = dialog.session.undo_stack.index()
+    components[0].setValue(.25)
+    application.processEvents()
+    np.testing.assert_array_equal(dialog.session.value(("MODE", "MDIR"))[1], [.25, 0., 1.])
+    assert dialog.session.undo_stack.index() == count + 1
+    item = dialog.tree_editor.option_item(("MODE", "MDIR"))
+    assert item.child(item.childCount() - 1).text(0) == "[2]"
     dialog.close()
 
 
@@ -435,11 +420,7 @@ def test_expert_numbered_vectors_render_one_complete_value_per_child(application
     })
     dialog = InputParametersDialog(source)
     tree = dialog.tree_editor.tree
-    item, = tree.findItems(
-        'KE',
-        Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
-        0,
-    )
+    item, _ = expert_row(dialog, "KE")
 
     assert item.text(2) == '<2 values>'
     assert [item.child(index).text(0) for index in range(3)] == [
@@ -462,43 +443,3 @@ def test_expert_numbered_vectors_render_one_complete_value_per_child(application
     dialog.close()
 
 
-def test_clicking_tree_row_after_repeated_edit_keeps_scroll_position(application):
-    source = InputParameters.create('xas')
-    source.MODE.MDIR.set({'def': [0., 0., 1.], 2: [1., 0., 0.]})
-    dialog = InputParametersDialog(source)
-    dialog.resize(1000, 650)
-    dialog.show()
-    application.processEvents()
-    tree = dialog.tree_editor.tree
-    item, = tree.findItems(
-        'MDIR',
-        Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive,
-        0,
-    )
-    tree.scrollToItem(item)
-    application.processEvents()
-    child = item.child(1)
-    editor = tree.itemWidget(child, 2)
-    editor.setFocus()
-    editor.selectAll()
-    QTest.keyClicks(editor, '{.2,.3,.4}')
-    application.processEvents()
-
-    section = item.parent()
-    section_rect = tree.visualItemRect(section)
-    scrollbar = tree.verticalScrollBar()
-    position = scrollbar.value()
-    QTest.mouseClick(
-        tree.viewport(),
-        Qt.MouseButton.LeftButton,
-        pos=QPoint(100, section_rect.center().y()),
-    )
-    application.processEvents()
-
-    assert scrollbar.value() == position
-    assert item.child(1).text(0) == '[2]'
-    np.testing.assert_allclose(
-        dialog.parameters().MODE.MDIR(all_values=True)[2],
-        [.2, .3, .4],
-    )
-    dialog.close()

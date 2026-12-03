@@ -10,7 +10,6 @@ from PyQt6.QtCore import Qt
 from ase2sprkkr.configuration import definition
 from ase2sprkkr_gui.gui.widgets.settings.ase2sprkkr import (
     Ase2sprkkrSettingsPage,
-    output_filter_value,
     output_filter_selection,
     selected_output_filter_value,
 )
@@ -34,47 +33,15 @@ def _capture_saves(monkeypatch, configuration):
     return persisted
 
 
-def test_output_filter_value_translates_modes_and_validates_regex():
-    assert output_filter_value("all", "") is True
-    assert output_filter_value("none", "") is False
-    assert output_filter_value("info_regex", "") == "info"
-    assert output_filter_value("info_regex", "ERROR|WARNING") == (
-        "info", "ERROR|WARNING"
-    )
-    assert output_filter_value("regex", "[Ee]rror") == "[Ee]rror"
-    assert output_filter_value("regex", '"ERROR"|"WARNING"') == (
-        "ERROR", "WARNING"
-    )
-    assert output_filter_value("info_regex", '"ERROR"|"WARNING"') == (
-        "info", "ERROR", "WARNING"
-    )
-    # Bare "info" is a special value; wrap it to retain regex semantics.
-    assert output_filter_value("regex", "info") == "(?:info)"
-    assert output_filter_value("info_regex", "info") == ("info", "(?:info)")
-    with pytest.raises(ValueError, match="Enter a regular expression"):
-        output_filter_value("regex", " ")
-    with pytest.raises(ValueError, match="Invalid output regular expression"):
-        output_filter_value("info_regex", "[unfinished")
-
-
 @pytest.mark.parametrize(
     ("stored", "all_output", "info", "matching", "regex"),
     [
-        (True, True, False, False, ""),
-        (False, False, False, False, ""),
-        ("info", False, True, False, ""),
-        (("info",), False, True, False, ""),
         (("info", "info"), False, True, False, ""),
-        (("ERROR", "WARNING"), False, False, True, '"ERROR"|"WARNING"'),
-        (("info", "ERROR", "WARNING"), False, True, True,
-         '"ERROR"|"WARNING"'),
         ((False, "info", "WARN"), False, True, True, "WARN"),
         ((True, "info", "WARN"), True, False, False, ""),
         ((False, False), False, False, False, ""),
         ((), False, False, False, ""),
         (("", "ERROR"), False, False, True, '""|"ERROR"'),
-        ("('info')", False, True, False, ""),
-        ('("info",)', False, True, False, ""),
         ("('info', 'WARN')", False, True, True, "WARN"),
     ],
 )
@@ -84,14 +51,6 @@ def test_existing_filter_combinations_map_to_checkboxes(
     assert output_filter_selection(stored) == (
         all_output, info, matching, regex
     )
-
-
-def test_checkbox_state_converts_to_core_filter():
-    # Disabled regex text is ignored. Quoted alternatives remain distinct.
-    assert selected_output_filter_value(True, True, True, "[") is True
-    assert selected_output_filter_value(False, True, False, "[") == "info"
-    assert selected_output_filter_value(False, False, False, "ERROR") is False
-    assert selected_output_filter_value(False, False, True, '"ERROR"|"WARNING"') == ("ERROR", "WARNING")
 
 
 def test_regex_combination_preserves_inline_flags():
@@ -114,13 +73,6 @@ def test_unrepresentable_output_filter_is_detected():
 
 def test_shared_settings_page_stages_changes_until_save(monkeypatch):
     configuration = _configuration()
-    page = Ase2sprkkrSettingsPage(configuration=configuration)
-    selected = output_filter_selection(configuration.running.print_output())
-    assert selected is not None
-    assert (page.print_all.isChecked(), page.print_info.isChecked(),
-            page.print_regex.isChecked(), page.output_filter.text()) == selected
-    assert page.changes() == []
-    page.close()
     configuration.running.print_output.set("info")
     saved = _capture_saves(monkeypatch, configuration)
     page = Ase2sprkkrSettingsPage(configuration=configuration)
@@ -128,6 +80,58 @@ def test_shared_settings_page_stages_changes_until_save(monkeypatch):
     assert "ase2sprkkr library settings" in page.scope_notice.text()
     page.save()
     assert saved == []
+    assert page.print_all.text() == "Print all output"
+    assert page.print_info.text() == "Print summary info"
+    assert page.print_regex.text() == "Print lines matching regex"
+    assert not page.print_all.isChecked()
+    assert page.print_info.isChecked()
+    assert not page.print_regex.isChecked()
+    assert page.output_filter.text() == ""
+    assert not page.output_filter.isHidden()
+    assert not page.regex_label.isHidden()
+    assert not page.output_filter.isEnabled()
+
+    page.print_regex.setChecked(True)
+    assert page.output_filter.isEnabled()
+    with pytest.raises(ValueError, match="Enter a regular expression"):
+        page.changes()
+    page.output_filter.setText("[")
+    with pytest.raises(ValueError, match="Invalid output regular expression"):
+        page.changes()
+    page.output_filter.setText("info")
+    assert page.changes() == [(page._config.running.print_output, ("info", "(?:info)"))]
+    page.output_filter.setText("WARNING")
+    assert page.changes() == [
+        (page._config.running.print_output, ("info", "WARNING"))
+    ]
+
+    page.print_info.setChecked(False)
+    assert page.changes() == [
+        (page._config.running.print_output, "WARNING")
+    ]
+
+    page.output_filter.setText("[")
+    page.print_all.setChecked(True)
+    assert page.print_all.isChecked()
+    assert not page.print_info.isChecked()
+    assert not page.print_regex.isChecked()
+    assert not page.print_info.isEnabled()
+    assert not page.print_regex.isEnabled()
+    assert not page.output_filter.isEnabled()
+    assert not page.output_filter.isHidden()
+    assert page.changes() == [
+        (page._config.running.print_output, True)
+    ]
+
+    page.print_all.setChecked(False)
+    assert page.print_info.isEnabled()
+    assert page.print_regex.isEnabled()
+    assert page.changes() == [
+        (page._config.running.print_output, False)
+    ]
+    page.print_info.setChecked(True)
+    assert page.changes() == []  # Disabled invalid regex text is ignored.
+    page.output_filter.clear()
     page.empty_spheres.setCurrentIndex(page.empty_spheres.findData(True))
     assert page.print_info.isChecked()
     page.print_regex.setChecked(True)
@@ -169,80 +173,6 @@ def test_shared_settings_page_stages_changes_until_save(monkeypatch):
     page.close()
 
 
-def test_cancelling_settings_dialog_never_saves_shared_values(tmp_path, monkeypatch):
-    from ase2sprkkr_gui.gui.application.settings import ApplicationSettings
-    from ase2sprkkr_gui.gui.dialogs.settings import SettingsDialog
-
-    configuration = _configuration()
-    saved = _capture_saves(monkeypatch, configuration)
-    dialog = SettingsDialog(
-        ApplicationSettings(tmp_path / "settings.json"),
-        ase_configuration=configuration,
-    )
-    dialog.ase2sprkkr_page.empty_spheres.setCurrentIndex(
-        dialog.ase2sprkkr_page.empty_spheres.findData(True)
-    )
-    dialog.reject()
-
-    assert configuration.running.empty_spheres() == "auto"
-    assert saved == []
-    assert not (tmp_path / "settings.json").exists()
-    dialog.close()
-
-
-def test_output_checkboxes_and_regex_field_enablement():
-    configuration = _configuration()
-    configuration.running.print_output.set("info")
-    page = Ase2sprkkrSettingsPage(configuration=configuration)
-    assert page.print_all.text() == "Print all output"
-    assert page.print_info.text() == "Print summary info"
-    assert page.print_regex.text() == "Print lines matching regex"
-    assert not page.print_all.isChecked()
-    assert page.print_info.isChecked()
-    assert not page.print_regex.isChecked()
-    assert page.output_filter.text() == ""
-    assert not page.output_filter.isHidden()
-    assert not page.regex_label.isHidden()
-    assert not page.output_filter.isEnabled()
-
-    page.print_regex.setChecked(True)
-    assert page.output_filter.isEnabled()
-    with pytest.raises(ValueError, match="Enter a regular expression"):
-        page.changes()
-    page.output_filter.setText("[")
-    with pytest.raises(ValueError, match="Invalid output regular expression"):
-        page.changes()
-    page.output_filter.setText("WARNING")
-    assert page.changes() == [
-        (page._config.running.print_output, ("info", "WARNING"))
-    ]
-
-    page.print_info.setChecked(False)
-    assert page.changes() == [
-        (page._config.running.print_output, "WARNING")
-    ]
-
-    page.print_all.setChecked(True)
-    assert page.print_all.isChecked()
-    assert not page.print_info.isChecked()
-    assert not page.print_regex.isChecked()
-    assert not page.print_info.isEnabled()
-    assert not page.print_regex.isEnabled()
-    assert not page.output_filter.isEnabled()
-    assert not page.output_filter.isHidden()
-    assert page.changes() == [
-        (page._config.running.print_output, True)
-    ]
-
-    page.print_all.setChecked(False)
-    assert page.print_info.isEnabled()
-    assert page.print_regex.isEnabled()
-    assert page.changes() == [
-        (page._config.running.print_output, False)
-    ]
-    page.close()
-
-
 def test_settings_dialog_accept_saves_shared_configuration(tmp_path, monkeypatch):
     from PyQt6.QtWidgets import QDialog
 
@@ -252,14 +182,30 @@ def test_settings_dialog_accept_saves_shared_configuration(tmp_path, monkeypatch
 
     configuration = _configuration()
     saved = _capture_saves(monkeypatch, configuration)
+    cancelled = SettingsDialog(ApplicationSettings(tmp_path / "settings.json"),
+                               profile_store=ExecutionProfileStore(configuration),
+                               ase_configuration=configuration)
+    page = cancelled.ase2sprkkr_page
+    page.empty_spheres.setCurrentIndex(page.empty_spheres.findData(True))
+    cancelled.reject()
+    assert configuration.running.empty_spheres() == "auto"
+    assert not saved and not (tmp_path / "settings.json").exists()
+    cancelled.close()
+
     dialog = SettingsDialog(
         ApplicationSettings(tmp_path / "settings.json"),
         profile_store=ExecutionProfileStore(configuration),
     )
     profiles = dialog.run_configurations_page
     assert profiles.list.currentItem().data(Qt.ItemDataRole.UserRole) == "local"
+    assert profiles.make_default_button.isEnabled()
+    assert configuration.default_profile() is None
     profiles.make_default_button.click()
-    assert configuration.default_profile() is None  # Staged until Save.
+    assert configuration.default_profile() is None
+    assert profiles.list.currentItem().text().startswith("★ local")
+    assert "default" in profiles.list.currentItem().text()
+    assert not profiles.make_default_button.isEnabled()
+    assert profiles.automatic_default_button.isEnabled()
     page = dialog.ase2sprkkr_page
     page.empty_spheres.setCurrentIndex(page.empty_spheres.findData(False))
 
@@ -270,32 +216,8 @@ def test_settings_dialog_accept_saves_shared_configuration(tmp_path, monkeypatch
     assert saved
     dialog.close()
 
-
-def test_explicit_default_is_highlighted_and_editable_on_profiles_page(monkeypatch):
-    from ase2sprkkr_gui.gui.application.execution_profiles import ExecutionProfileStore
     from ase2sprkkr_gui.gui.widgets.settings.run_configurations import RunConfigurationsPage
-
-    configuration = _configuration()
-    saved = _capture_saves(monkeypatch, configuration)
-    page = RunConfigurationsPage(store=ExecutionProfileStore(configuration))
-    item = page.list.currentItem()
-    assert item.data(Qt.ItemDataRole.UserRole) == "local"
-    assert page.make_default_button.isEnabled()
-    assert configuration.default_profile() is None
-
-    page.make_default_button.click()
-    assert configuration.default_profile() is None  # Save/OK not pressed.
-    item = page.list.currentItem()
-    assert item.text().startswith("★ local")
-    assert "default" in item.text()
-    assert not page.make_default_button.isEnabled()
-    assert page.automatic_default_button.isEnabled()
-
-    page.save()
-    assert configuration.default_profile() == "local"
-    assert len(saved) == 1
-
-    page.close()
+    initial_saves = len(saved)
     page = RunConfigurationsPage(store=ExecutionProfileStore(configuration))
     assert page.list.currentItem().text().startswith("★ local")
     assert page.default_status.text() == "Default: local"
@@ -305,7 +227,7 @@ def test_explicit_default_is_highlighted_and_editable_on_profiles_page(monkeypat
     assert "Automatic" in page.default_status.text()
     page.save()
     assert configuration.default_profile() is None
-    assert len(saved) == 2
+    assert len(saved) == initial_saves + 1
     page.close()
     page = RunConfigurationsPage(store=ExecutionProfileStore(configuration))
     page.make_default_button.click()
@@ -318,7 +240,7 @@ def test_explicit_default_is_highlighted_and_editable_on_profiles_page(monkeypat
     page.save()
     assert configuration.default_profile() is None
     assert "local" not in configuration.profiles
-    assert len(saved) == 4
+    assert len(saved) == initial_saves + 3
     page.close()
 
 
@@ -364,6 +286,7 @@ def test_loading_multiple_regexes_does_not_rewrite_them_on_other_changes(monkeyp
 @pytest.mark.parametrize(
     ("stored", "all_output", "info", "matching", "regex"),
     [
+        (None, None, None, None, None),  # Native configuration default
         (True, True, False, False, ""),
         (False, False, False, False, ""),
         ("info", False, True, False, ""),
@@ -372,11 +295,16 @@ def test_loading_multiple_regexes_does_not_rewrite_them_on_other_changes(monkeyp
         ('("info",)', False, True, False, ""),
         ("ERROR|WARNING", False, False, True, "ERROR|WARNING"),
         (("info", "ERROR|WARNING"), False, True, True, "ERROR|WARNING"),
+        (("ERROR", "WARNING"), False, False, True, '"ERROR"|"WARNING"'),
+        (("info", "ERROR", "WARNING"), False, True, True, '"ERROR"|"WARNING"'),
     ],
 )
 def test_output_checkboxes_roundtrip_existing_values(stored, all_output, info, matching, regex, monkeypatch):
     configuration = _configuration()
-    configuration.running.print_output.set(stored)
+    if stored is None:
+        all_output, info, matching, regex = output_filter_selection(configuration.running.print_output())
+    else:
+        configuration.running.print_output.set(stored)
     saved = _capture_saves(monkeypatch, configuration)
     page = Ase2sprkkrSettingsPage(configuration=configuration)
     assert page.print_all.isChecked() is all_output
@@ -391,5 +319,3 @@ def test_output_checkboxes_roundtrip_existing_values(stored, all_output, info, m
     else:
         assert page.changes() == []
     page.close()
-
-

@@ -32,41 +32,13 @@ from ase2sprkkr_gui.gui.workflow.model import (
     UseForNewCalculation,
     VisualizeStructure,
 )
-from ase2sprkkr_gui.main import GuiApplication
+from gui_test_support import make_gui, wait_until, workflow_commands as _commands
 
 
 def _workflow(tmp_path, *, workspace=None):
-    gui = GuiApplication(
-        workspace=workspace,
-        recent_files_path=tmp_path / "recent.json",
-        settings_path=tmp_path / "settings.json",
-    )
+    gui = make_gui(tmp_path, workspace=workspace)
     return gui, gui.create_workflow_window()
 
-
-def _commands(window):
-    return tuple(
-        action.command
-        for group in window.workflow_plan.groups
-        for action in group.actions
-    )
-
-
-
-@pytest.mark.parametrize("button, flow", [
-    ("load_result_button", "choose_and_load_output"),
-    ("import_directory_button", "choose_and_load_output_directory"),
-])
-def test_results_import_buttons_dispatch_existing_flows(tmp_path, monkeypatch, button, flow):
-    gui, guided = _workflow(tmp_path)
-    imports = []
-    monkeypatch.setattr(workflow_module.file_flows, flow,
-                        lambda controller, history, parent: imports.append((controller, history, parent)))
-    control = getattr(guided.result_actions_widget, button)
-    assert control.isEnabled()
-    control.click()
-    assert imports == [(gui.controller, gui.recent_files, guided)]
-    guided.close()
 
 
 def test_action_columns_classify_embedded_and_restart_workflows():
@@ -97,26 +69,18 @@ def test_action_columns_classify_embedded_and_restart_workflows():
     assert column(CustomTask()) == "calculate"
 
 
-def test_structure_and_calculation_columns_track_workspace_state(tmp_path):
-    import json
-    from ase2sprkkr_gui.gui.controllers.persistent_jobs import PersistentJobsController
-    from ase2sprkkr_gui.gui.workflow.model import WorkflowSection
-
-    application = QApplication.instance() or QApplication([])
+def test_structure_and_calculation_columns_track_workspace_state(tmp_path, monkeypatch):
+    application = QApplication.instance()
     workspace = WorkspaceState()
-    structure = tmp_path / "Fe.cif"
-    structure.touch()
-    history = tmp_path / "recent.json"
-    history.write_text(json.dumps({"recent_files": {"structure": [str(structure)], "input": [], "output": []}, "last_recent_kind": "structure"}))
-    gui, window = _workflow(tmp_path, workspace=workspace)
-    assert gui.controller.parent() is gui
-    assert gui.recent_files.parent() is gui
-    assert gui.recent_files.paths("structure") == (str(structure),)
-    assert gui.create_workflow_window() is window
-    assert window.controller is gui.controller
-    assert window.recent_history is gui.recent_files
-    assert gui.findChildren(PersistentJobsController) == [gui.persistent_jobs_controller]
-    assert CustomTask() in [action.command for action in window.workflow_plan.group(WorkflowSection.CUSTOM).actions]
+    _gui, window = _workflow(tmp_path, workspace=workspace)
+    assert _gui.controller.parent() is _gui
+    assert _gui.recent_files.parent() is _gui
+    assert _gui.create_workflow_window() is window
+    assert window.controller is _gui.controller
+    assert window.recent_history is _gui.recent_files
+    from ase2sprkkr_gui.gui.controllers.persistent_jobs import PersistentJobsController
+    assert _gui.findChildren(PersistentJobsController) == [_gui.persistent_jobs_controller]
+    assert window._load_input_button.text() == "Load Input File"
     window.show()
     application.processEvents()
     inspector = window._structure_overview
@@ -129,6 +93,16 @@ def test_structure_and_calculation_columns_track_workspace_state(tmp_path):
         }
 
     assert window._structure_title.text() == "Start with..."
+    assert ExplainEmbedding() in _commands(window)
+    with monkeypatch.context() as patch:
+        patch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.No)
+        window.execute_workflow_command(ExplainEmbedding())
+    gui_settings = _gui.settings
+    assert not gui_settings.show_embedded_cluster_hint
+    assert ExplainEmbedding() not in _commands(window)
+    saved = gui_settings.__class__(gui_settings.path)
+    saved.load()
+    assert not saved.show_embedded_cluster_hint
     assert CreateStructure(CreateStructureKind.THREE_D) in _commands(window)
     assert window._subtitle.isHidden()
     assert window.findChild(QLabel, "workflowCalculateTitle").text() == "Calculate"
@@ -139,6 +113,7 @@ def test_structure_and_calculation_columns_track_workspace_state(tmp_path):
         "First, create a structure or load an existing structure or potential."
     )
     assert window._custom_button.text() == "Custom Input File"
+    assert CustomTask() in _commands(window)
     assert not window._repeat_button.isEnabled()
 
     window.controller.replace_structure(
@@ -147,9 +122,7 @@ def test_structure_and_calculation_columns_track_workspace_state(tmp_path):
     application.processEvents()
 
     assert window._structure_title.text() == "Structure"
-    assert workspace.structure.value.atoms is gui.controller.atoms
-    assert window._load_input_button.text() == "Load Input File"
-    assert "Custom calculation" in [action.title for action in window.workflow_plan.group(WorkflowSection.CUSTOM).actions]
+    assert window.controller.atoms is _gui.controller.atoms is workspace.structure.value.atoms
     assert RunTask("scf") in _commands(window)
     assert CreateStructure(CreateStructureKind.THREE_D) not in _commands(window)
     assert not inspector.isHidden()
@@ -169,43 +142,66 @@ def test_structure_and_calculation_columns_track_workspace_state(tmp_path):
     assert "Edit Structure" not in names(window._actions)
     assert "Visualize Structure" not in names(window._actions)
     assert all("SCF" not in name for name in names(window._structure_actions))
+    calls = []
+    monkeypatch.setattr(workflow_module.visualization_flow, "visualize_structure", lambda *args: calls.append(args))
+    inspector.external_viewer_button.click()
+    assert calls == [(_gui.controller, _gui.settings, window)]
 
+    from ase2sprkkr import InputParameters, SPRKKRAtoms
+    import numpy as np
+
+    alloy = Atoms("FeFeNi", cell=(3., 3., 3.), pbc=True)
+    alloy.set_array("spacegroup_kinds", np.array([0, 0, 1], dtype=int))
+    alloy.info["occupancy"] = {"0": {"Fe": .5, "Co": .5}, "1": {"Ni": 1.}}
+    window.controller.replace_structure(alloy)
+    assert "occupancy" not in alloy.arrays
+    assert "Composition: (Fe|Co)2Ni" in inspector.details.text()
+    assert window.workflow_plan.subtitle.startswith("Current structure: (Fe|Co)2Ni  •  ")
+
+    for status in ("CONVERGED", "START"):
+        atoms = SPRKKRAtoms.promote_ase_atoms(Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True), symmetry=False)
+        atoms.sprkkr_scf["SCFSTATUS"] = status
+        window.controller.replace_structure(atoms)
+        assert ("SCF status: CONVERGED" in inspector.details.text()) == (status == "CONVERGED")
+    window.controller.replace_input_parameters(InputParameters.create("scf"))
+    window.controller.change_directory(str(tmp_path))
     window.controller.reset()
     application.processEvents()
+    assert inspector.details.text() == ""
     assert window._structure_title.text() == "Start with..."
-    assert CreateStructure(CreateStructureKind.THREE_D) in _commands(window)
     assert not window._actions.has_actions
     assert window._custom_button.text() == "Custom Input File"
     assert inspector.isHidden()
     assert window._subtitle.isHidden()
-    assert Load(LoadKind.STRUCTURE) in _commands(window)
+    assert "Load a Structure" in names(window._structure_actions)
     window.close()
 
 
-def test_recent_potential_load_rebuilds_workflow_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", [".pot", ".pot_new"])
+def test_recent_potential_load_rebuilds_workflow_once(tmp_path, monkeypatch, suffix, native_embedded_potentials):
     """Changing a recent position must not rebuild the loaded structure twice."""
-    gui, window = _workflow(tmp_path)
-    old_path = tmp_path / "old.pot"
-    other_path = tmp_path / "other.pot"
-    old_path.touch()
+    from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
+    from ase2sprkkr_gui.gui.workflow.model import WorkflowSection
+    history = RecentFiles(tmp_path / "recent.json")
+    host, _ = native_embedded_potentials
+    old_path, other_path, missing = (tmp_path / name for name in ("Fe" + suffix, "other.pot", "deleted.cif"))
+    old_path.write_bytes(host.read_bytes())
     other_path.touch()
-    gui.recent_files.remember("structure", old_path)
-    gui.recent_files.remember("structure", other_path)
+    for path in (missing, old_path, other_path):
+        history.remember("structure", path)
+    from ase2sprkkr import InputParameters
+    parameters = InputParameters.for_task("SCF")
+    gui, window = _workflow(tmp_path, workspace=WorkspaceState(input_parameters=parameters))
+    assert window.workflow_plan.group(WorkflowSection.LOAD) is not None
+    wait_until(lambda: gui.recent_files.paths("structure") == (str(other_path), str(old_path)), timeout=2)
+    recent = next(a for a in window.workflow_plan.group(WorkflowSection.LOAD).actions
+                  if isinstance(a.command, ContinueRecent))
+    assert tuple(item.command.path for item in recent.menu[0].items) == (str(other_path), str(old_path))
 
-    atoms = Atoms("Fe", cell=(3, 3, 3), pbc=True)
-    monkeypatch.setattr(
-        workflow_module.file_flows.Potential, "is_cluster_file",
-        staticmethod(lambda _path: False),
-    )
-
-    def load_candidate(_path, _parent, *, reader, on_loaded):
-        candidate = SimpleNamespace(atoms=atoms)
-        on_loaded(candidate)
-        return candidate
-
-    monkeypatch.setattr(
-        workflow_module.file_flows, "load_structure_candidate", load_candidate,
-    )
+    native_read = workflow_module.file_flows.Potential.from_file
+    reads = []
+    monkeypatch.setattr(workflow_module.file_flows.Potential, "from_file",
+                        lambda value: reads.append(value) or native_read(value))
 
     rendered = []
     for widget in (window._structure_actions, window._actions):
@@ -218,34 +214,28 @@ def test_recent_potential_load_rebuilds_workflow_once(tmp_path, monkeypatch):
         monkeypatch.setattr(widget, "set_plan", count)
 
     window._continue_recent("structure", str(old_path))
-    assert gui.controller.atoms is atoms
+    controller = gui.controller
+    assert reads == [old_path.resolve()]
+    assert controller.atoms is not None
+    state = controller.result_store.state(controller.state_id)
+    assert state.potential_version.is_current(old_path)
+    assert state.structure_snapshot is None
+    assert controller.directory == str(tmp_path.resolve())
+    assert controller.potential_path == str(old_path.resolve())
+    assert not controller.has_unsaved_structure
+    assert controller.input_parameters is parameters
     assert gui.recent_files.paths("structure")[0] == str(old_path)
     assert len(rendered) == 2  # One refresh, two action columns.
-    gui.controller.resultChanged.emit(object())
+    gui.controller.resultViewChanged.emit(None)
     assert len(rendered) == 2
 
-    window.close()
-
-
-
-def test_hostless_recent_cluster_refreshes_only_once(tmp_path, monkeypatch):
-    gui, window = _workflow(tmp_path)
-    rendered = []
-    original = window._structure_actions.set_plan
-
-    def count(plan):
-        rendered.append(plan)
-        original(plan)
-
-    monkeypatch.setattr(window._structure_actions, "set_plan", count)
+    rendered.clear()
     path = tmp_path / "without-host.clu.pot"
     gui.controller.load_unresolved_cluster(object(), path)
-    assert len(rendered) == 1
+    assert len(rendered) == 2
     assert gui.controller.unresolved_cluster_path == path.resolve()
-
-    # This read-only plan has no recent-file menu to update.
     gui.recent_files.remember("structure", path)
-    assert len(rendered) == 1
+    assert len(rendered) == 2
     window.close()
 
 
@@ -256,7 +246,7 @@ def test_python_bulk_keeps_embedding_action_reachable_in_small_window(tmp_path, 
     from ase2sprkkr_gui.gui.application.shell_history import PythonReplHistory, ShellHistory
     from ase2sprkkr_gui.gui.dialogs.structures import shell
 
-    application = QApplication.instance() or QApplication([])
+    application = QApplication.instance()
     monkeypatch.setattr(
         QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Discard
     )
@@ -357,12 +347,17 @@ def test_typed_commands_are_dispatched_without_title_interpretation(tmp_path, mo
     window.close()
 
 
-@pytest.mark.parametrize("outcome", ["cancel-create", "layer", "keep-bulk", "discard-bulk"])
+@pytest.mark.parametrize("outcome", [
+    "cancel-create", "layer", "keep-bulk", "discard-bulk", "existing-surface", "existing-interface",
+])
 def test_create_2d_workflow_publishes_only_accepted_structure(tmp_path, monkeypatch, outcome):
-    from PyQt6.QtWidgets import QMessageBox
+    from PyQt6.QtWidgets import QDialog
+    from ase2sprkkr_gui.gui.dialogs.structures import build_2d as build_2d_module
     from ase2sprkkr_gui.gui.flows.structure_candidates import StructureCandidate
 
     _gui, window = _workflow(tmp_path)
+    existing = outcome.startswith("existing-")
+    surface = outcome in ("cancel-create", "layer", "existing-surface")
     if outcome != "layer":
         window.controller.replace_structure(Atoms("Cu", cell=(2.8, 2.8, 2.8), pbc=True))
     original = window.controller.atoms
@@ -374,22 +369,32 @@ def test_create_2d_workflow_publishes_only_accepted_structure(tmp_path, monkeypa
     monkeypatch.setattr(flows, "create_structure_candidate", lambda *a, **kw:
                         None if outcome == "cancel-create" else StructureCandidate(bulk))
 
-    def select(candidate, **kwargs):
-        calls.append(candidate)
-        assert candidate is bulk
-        assert window.controller.atoms is original
-        assert window.controller.structure_generation == generation
-        assert kwargs["surface_mode"] is (outcome == "layer")
-        return layer if outcome == "layer" else None
+    class FakeDialog:
+        def __init__(self, atoms, parent=None, *, recent_files, surface_mode=False):
+            calls.append(atoms)
+            assert atoms is (original if existing else bulk)
+            assert parent is window
+            assert recent_files is window.recent_history
+            assert surface_mode is surface
+            assert window.controller.atoms is original
+            assert window.controller.structure_generation == generation
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted if outcome == "layer" else QDialog.DialogCode.Rejected
+
+        def result_atoms(self):
+            return layer
 
     def ask(*args, **kwargs):
         prompts.append(args)
         assert window.controller.atoms is original
         return QMessageBox.StandardButton.Yes if outcome == "keep-bulk" else QMessageBox.StandardButton.No
 
-    monkeypatch.setattr(flows, "select_build_2d_structure", select)
+    monkeypatch.setattr(build_2d_module, "Build2DStructureDialog", FakeDialog)
     monkeypatch.setattr(flows.QMessageBox, "question", ask)
-    if outcome in ("cancel-create", "layer"):
+    if existing:
+        window._build_2d(surface_mode=surface)
+    elif surface:
         window._create_surface()
     else:
         window._create_transition()
@@ -405,34 +410,9 @@ def test_create_2d_workflow_publishes_only_accepted_structure(tmp_path, monkeypa
 def test_workflow_has_fixed_header_actions_and_results_utility_footer(
     tmp_path, monkeypatch
 ):
-    application = QApplication.instance() or QApplication([])
+    application = QApplication.instance()
     gui, window = _workflow(tmp_path)
 
-    # Check ownership and action availability, independently of screen width.
-    results = window.findChild(QWidget, "workflowResultsColumn")
-    nav = window.findChild(QWidget, "workflowResultsNavigation")
-    footer = window._results_footer
-    assert nav.parentWidget() is results
-    assert footer.parentWidget() is results
-    for button in (
-        window._recent_results_button,
-        window._result_actions_widget.load_result_button,
-        window._result_actions_widget.import_directory_button,
-    ):
-        assert nav.isAncestorOf(button)
-    for button in (
-        window._project_browser_button, window._settings_button, window._close_button,
-    ):
-        assert footer.isAncestorOf(button)
-
-    for button, shortcut in ((window._settings_button, "Ctrl+,"), (window._close_button, "Ctrl+Q")):
-        assert button.shortcut().toString() == shortcut
-        assert shortcut in button.toolTip()
-    assert window._start_over_button.isHidden()
-    assert not window._start_over_button.isEnabled()
-    assert not window._recent_structures_button.isEnabled()
-    assert not window._recent_results_button.isEnabled()
-    assert not window._repeat_button.isEnabled()
     window.showNormal()
     window.resize(2140, 900)
     application.processEvents()
@@ -469,6 +449,42 @@ def test_workflow_has_fixed_header_actions_and_results_utility_footer(
                 assert not any(rect.intersects(other) for other in rectangles)
                 rectangles.append(rect)
 
+    # Check ownership and action availability, independently of screen width.
+    results = window.findChild(QWidget, "workflowResultsColumn")
+    nav = window.findChild(QWidget, "workflowResultsNavigation")
+    footer = window._results_footer
+    assert nav.parentWidget() is results
+    assert footer.parentWidget() is results
+    for button in (
+        window._recent_results_button,
+        window._result_actions_widget.load_result_button,
+        window._result_actions_widget.import_directory_button,
+    ):
+        assert nav.isAncestorOf(button)
+    for button in (
+        window._project_browser_button, window._settings_button, window._close_button,
+    ):
+        assert footer.isAncestorOf(button)
+
+    for button, shortcut in ((window._settings_button, "Ctrl+,"), (window._close_button, "Ctrl+Q")):
+        assert button.shortcut().toString() == shortcut
+        assert shortcut in button.toolTip()
+    assert window._start_over_button.isHidden()
+    assert not window._start_over_button.isEnabled()
+    assert not window._recent_structures_button.isEnabled()
+    assert not window._recent_results_button.isEnabled()
+    assert not window._repeat_button.isEnabled()
+
+    for button, flow in (("load_result_button", "choose_and_load_output"),
+                         ("import_directory_button", "choose_and_load_output_directory")):
+        imports = []
+        monkeypatch.setattr(workflow_module.file_flows, flow,
+                            lambda controller, history, parent: imports.append((controller, history, parent)))
+        control = getattr(window.result_actions_widget, button)
+        assert control.isEnabled()
+        control.click()
+        assert imports == [(gui.controller, gui.recent_files, window)]
+
     actions = []
     monkeypatch.setattr(
         workflow_module.custom_flow, "choose_custom_input",
@@ -492,8 +508,27 @@ def test_workflow_has_fixed_header_actions_and_results_utility_footer(
     assert actions == [
         "projects", "load", "custom", ("settings", gui.settings, window),
     ]
-    assert gui._project_browser is not None
-    assert gui._project_browser.isVisible()
+    first = gui._project_browser
+    assert first.isVisible()
+    assert first._repository is gui.projects
+    assert first._persistent_jobs_controller is gui.persistent_jobs_controller
+    assert first._active_project_id is None
+    assert first.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    from unittest.mock import Mock
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    with monkeypatch.context() as m:
+        for method in ("show", "raise_", "activateWindow"):
+            m.setattr(first, method, Mock())
+        window._project_browser_button.click()
+        assert gui._project_browser is first
+        for method in ("show", "raise_", "activateWindow"):
+            getattr(first, method).assert_called_once_with()
+    first.close()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert gui._project_browser is None
+    window._project_browser_button.click()
+    assert gui._project_browser is not first
+    assert gui._project_browser._persistent_jobs_controller is gui.persistent_jobs_controller
     window.show()
     application.processEvents()
     confirmations = []
@@ -513,13 +548,47 @@ def test_workflow_has_fixed_header_actions_and_results_utility_footer(
 
 
 def test_footer_recent_shortcuts_and_menus_react_to_history(tmp_path, monkeypatch):
-    application = QApplication.instance() or QApplication([])
+    application = QApplication.instance()
     gui, window = _workflow(tmp_path)
     paths = {
         "structure": [tmp_path / "older.pot", tmp_path / "newer.pot"],
         "input": [tmp_path / "older.inp", tmp_path / "newer.inp"],
         "output": [tmp_path / "older.out", tmp_path / "newer.out"],
     }
+    from ase2sprkkr_gui.gui.workflow.model import RepeatRecentInput
+    from ase2sprkkr_gui.gui.flows import custom_calculation
+
+    assert not window._repeat_button.isEnabled()
+    saved = paths["input"][0]
+    saved.touch()
+    gui.recent_files.remember("input", saved)
+    application.processEvents()
+    assert window._repeat_button.isEnabled()
+    opened = []
+    monkeypatch.setattr(custom_calculation, "load_custom_input",
+                        lambda controller, history, parent, file_path, **kw: opened.append(
+                            (controller, history, parent, file_path)) or True)
+    window._repeat_button.click()
+    assert opened == [(gui.controller, gui.recent_files, window, str(saved.resolve()))]
+    assert gui.controller.input_parameters is None
+    assert not window._recent_structures_button.isEnabled()
+
+    structure = paths["structure"][0]
+    structure.touch()
+    rendered = []
+    original = window._structure_actions.set_plan
+
+    def count(plan):
+        rendered.append(plan)
+        original(plan)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window._structure_actions, "set_plan", count)
+        gui.recent_files.remember("structure", structure)
+        application.processEvents()
+    assert len(rendered) == 1
+    assert window._recent_structures_button.isEnabled()
+
     for kind, entries in paths.items():
         for entry in entries:
             entry.write_text("test")
@@ -561,7 +630,7 @@ def test_footer_recent_shortcuts_and_menus_react_to_history(tmp_path, monkeypatc
         ("structure", str(paths["structure"][0])),
     ]
     from ase2sprkkr_gui.gui.workflow.model import (
-        LoadAllRecentResults, RepeatRecentInput,
+        LoadAllRecentResults,
     )
     assert events[2:4] == [
         RepeatRecentInput(str(paths["input"][1])),
@@ -585,6 +654,7 @@ def test_footer_recent_shortcuts_and_menus_react_to_history(tmp_path, monkeypatc
 
     gui.controller.replace_structure(Atoms("Fe", cell=(3, 3, 3), pbc=True))
     application.processEvents()
+    assert window._repeat_button.isEnabled()
     assert window._start_over_button.isEnabled()
     assert not window._start_over_button.isHidden()
     assert window._custom_button.accessibleName() == "Custom Calculation"
@@ -593,27 +663,11 @@ def test_footer_recent_shortcuts_and_menus_react_to_history(tmp_path, monkeypatc
     window.close()
 
 
-def test_external_structure_viewer_dispatches_current_structure(tmp_path, monkeypatch):
-    application = QApplication.instance() or QApplication([])
-    gui, window = _workflow(tmp_path)
-    gui.controller.replace_structure(Atoms("Fe", cell=(3, 3, 3), pbc=True))
-    application.processEvents()
-    calls = []
-    monkeypatch.setattr(
-        workflow_module.visualization_flow, "visualize_structure",
-        lambda *args: calls.append(args),
-    )
-    window._structure_overview.external_viewer_button.click()
-    assert calls == [(gui.controller, gui.settings, window)]
-    gui.controller.reset()
-    window.close()
-
-
-def test_guided_save_structure_writes_normal_atoms_without_running(tmp_path, monkeypatch):
+def test_guided_save_structure_and_embedded_shutdown_save(tmp_path, monkeypatch):
     from ase2sprkkr_gui.gui.flows import files as file_flows
     from ase2sprkkr_gui.gui.workflow.model import WorkflowSection
 
-    _gui, window = _workflow(tmp_path)
+    gui, window = _workflow(tmp_path)
     structure = Atoms("Fe", cell=[2.87] * 3, pbc=True)
     window.controller.replace_structure(structure)
     expected = tmp_path / "bulk.xyz"
@@ -621,32 +675,28 @@ def test_guided_save_structure_writes_normal_atoms_without_running(tmp_path, mon
         file_flows.QFileDialog, "getSaveFileName",
         lambda *_args: (str(expected), "XYZ (*.xyz)"),
     )
-    commands = tuple(
-        action.command
-        for action in window.workflow_plan.group(WorkflowSection.VIEW).actions
-    )
-    assert SaveStructure() in commands
+    assert SaveStructure() in _commands(window)
+    writes = []
+    write = file_flows.ase_write
+
+    def observe(path, atoms):
+        writes.append((path, atoms))
+        return write(path, atoms)
+
+    monkeypatch.setattr(file_flows, "ase_write", observe)
     window.execute_workflow_command(SaveStructure())
+    assert writes == [(expected.resolve(), structure)]
+    assert gui.recent_files.paths("structure") == (str(expected.resolve()),)
     assert expected.is_file()
     assert not window.controller.has_unsaved_structure
     assert window.controller.atoms is structure
-    window.close()
-
-
-def test_save_embedded_cluster_from_shutdown_keeps_host_and_writes_both_files(
-    tmp_path, monkeypatch,
-):
     from ase2sprkkr_gui.ase.embedding import EmbeddingDraft
-    from ase2sprkkr_gui.gui.flows import files as file_flows
-
-    gui, workflow = _workflow(tmp_path)
-    periodic_host = Atoms("Fe", cell=[2.87] * 3, pbc=True)
-    draft = EmbeddingDraft(periodic_host)
+    draft = EmbeddingDraft(structure)
     draft.include([draft.center])
     cluster = draft.to_atoms()
     gui.controller.replace_structure(cluster)
     assert gui.controller.has_unsaved_structure
-    assert gui.controller.atoms.embedding_host is periodic_host
+    assert gui.controller.atoms.embedding_host is structure
 
     destination = tmp_path / "embedded.clu"
     monkeypatch.setattr(
@@ -662,25 +712,5 @@ def test_save_embedded_cluster_from_shutdown_keeps_host_and_writes_both_files(
     assert destination.is_file()
     assert (tmp_path / "embedded.host.pot").is_file()
     assert not gui.controller.has_unsaved_structure
-    assert gui.controller.atoms.embedding_host is periodic_host
-    workflow.close()
-
-
-def test_introductory_cluster_action_appears_without_structure_and_can_be_hidden(
-    tmp_path, monkeypatch,
-):
-    gui, window = _workflow(tmp_path)
-    assert ExplainEmbedding() in _commands(window)
-    monkeypatch.setattr(
-        QMessageBox, "question",
-        lambda *_args: QMessageBox.StandardButton.No,
-    )
-
-    window.execute_workflow_command(ExplainEmbedding())
-
-    assert gui.settings.show_embedded_cluster_hint is False
-    assert ExplainEmbedding() not in _commands(window)
-    saved = gui.settings.__class__(gui.settings.path)
-    saved.load()
-    assert saved.show_embedded_cluster_hint is False
+    assert gui.controller.atoms.embedding_host is structure
     window.close()

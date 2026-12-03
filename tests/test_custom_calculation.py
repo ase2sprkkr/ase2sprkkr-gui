@@ -103,24 +103,27 @@ def test_custom_calculation_rejects_unsupported_free_cluster():
     assert "free clusters without a host" in error
 
 
-def test_task_chooser_filters_sorts_and_keeps_unsupported_selectable(monkeypatch):
-    _app()
+@pytest.mark.parametrize("has_structure", [False, True])
+def test_task_chooser_filters_sorts_and_keeps_unsupported_selectable(monkeypatch, has_structure):
     monkeypatch.setattr(task_chooser, "task_choices", lambda _atoms: _rows())
-    chooser = TaskChooserDialog(object())
+    chooser = TaskChooserDialog(object() if has_structure else None)
     assert [chooser.table.horizontalHeaderItem(i).text()
             for i in range(chooser.table.columnCount())] == [
-        "", "Name", "Possible", "Preferred", "Supported", "Experimental", "Info"
+        "", "Name", *(["Possible"] if has_structure else []),
+        "Preferred", "Supported", "Experimental", "Info",
     ]
-    assert _names(chooser.table) == ["A", "Z", "B", "C"]
-
+    assert (chooser.applicability_filter is not None) == has_structure
+    assert _names(chooser.table) == (["A", "Z", "B", "C"] if has_structure else ["A", "C", "B", "Z"])
     experimental_col = chooser._fields.index("experimental")
     chooser._sort_by_column(experimental_col)
     assert chooser._descending is True
-    assert _names(chooser.table) == ["A", "C", "Z", "B"]
+    assert _names(chooser.table) == (["A", "C", "Z", "B"] if has_structure else ["A", "C", "B", "Z"])
     chooser._sort_by_column(experimental_col)
     assert chooser._descending is False
-    assert _names(chooser.table) == ["Z", "B", "A", "C"]
-
+    assert _names(chooser.table) == (["Z", "B", "A", "C"] if has_structure else ["B", "Z", "A", "C"])
+    if not has_structure:
+        chooser.reject()
+        return
     chooser._sort_by_column(chooser._fields.index("name"))
     assert _names(chooser.table) == ["A", "B", "C", "Z"]
     chooser._sort_by_column(chooser._fields.index("name"))
@@ -130,62 +133,11 @@ def test_task_chooser_filters_sorts_and_keeps_unsupported_selectable(monkeypatch
     chooser.search.clear()
     chooser.applicability_filter.setCurrentText("No")
     assert _names(chooser.table) == ["B"]
-
     messages = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: (
-        messages.append(True) or QMessageBox.StandardButton.Yes
-    ))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: messages.append(True) or QMessageBox.StandardButton.Yes)
     chooser._accept_selection()
     assert chooser.result() == QDialog.DialogCode.Accepted
-    assert chooser.selected_task == "B"
-    assert messages
-
-
-def test_task_chooser_without_structure_has_no_applicability_column(monkeypatch):
-    _app()
-    monkeypatch.setattr(task_chooser, "task_choices", lambda _atoms: _rows())
-    chooser = TaskChooserDialog(None)
-    assert [chooser.table.horizontalHeaderItem(i).text()
-            for i in range(chooser.table.columnCount())] == [
-        "", "Name", "Preferred", "Supported", "Experimental", "Info"
-    ]
-    assert chooser.applicability_filter is None
-    assert _names(chooser.table) == ["A", "C", "B", "Z"]
-    experimental_col = chooser._fields.index("experimental")
-    chooser._sort_by_column(experimental_col)
-    assert chooser._descending is True
-    assert _names(chooser.table) == ["A", "C", "B", "Z"]
-    chooser._sort_by_column(experimental_col)
-    assert chooser._descending is False
-    assert _names(chooser.table) == ["B", "Z", "A", "C"]
-    chooser.reject()
-
-
-def test_custom_input_is_available_without_structure_and_does_not_publish_ipd(
-    tmp_path, monkeypatch,
-):
-    _app()
-    controller = WorkspaceController(WorkspaceState())
-    history = RecentFiles(tmp_path / "recent.json")
-    edited = []
-    monkeypatch.setattr(custom_flow, "TaskChooserDialog", lambda *_args, **_kwargs: SimpleNamespace(
-        exec=lambda: QDialog.DialogCode.Accepted, selected_task="SCF",
-    ))
-    monkeypatch.setattr(
-        custom_flow, "edit_custom_parameters",
-        lambda ctrl, files, parent, parameters, **_kw: (
-            edited.append((ctrl, files, parameters.task_name)) or True
-        ),
-    )
-    assert custom_flow.choose_custom_task(
-        controller, history, None, dataset_default_mode="empty"
-    )
-    assert edited == [(controller, history, "SCF")]
-    assert controller.input_parameters is None
-    assert controller.atoms is None
-    assert "CONTROL.POTFIL" in custom_flow.calculation_unavailable_reason(
-        controller, InputParameters.for_task("SCF"),
-    )
+    assert chooser.selected_task == "B" and messages
 
 
 @pytest.mark.parametrize(("guided", "embedded"), [(True, False), (False, True)])
@@ -230,8 +182,7 @@ def test_file_input_prepares_without_workspace_structure(tmp_path, monkeypatch, 
     def prepare(execution):
         request = execution.request
         assert request.directory == str(run_path)
-        assert request.potential is False
-        assert request.structure_id is None
+        assert request.source_versions
         assert request.state_id is None
         assert request.input_parameters.CONTROL.DATASET() == ("CoFe6" if embedded else "Fe")
         files = prepare_files(execution)
@@ -245,9 +196,9 @@ def test_file_input_prepares_without_workspace_structure(tmp_path, monkeypatch, 
         assert saved.CONTROL.ADSI() == ""
         return files
 
-    def select_profile(_parent, *, directory, **_options):
+    def select_profile(_parent, *, directory, input_parameters, **_options):
         assert directory == str(tmp_path)
-        return True, None, None, str(run_path), None, True, False
+        return True, None, input_parameters, str(run_path), None, True, False
 
     monkeypatch.setattr(dialog_type, "exec", configure)
     monkeypatch.setattr(custom_flow.calculation_flow, "_select_profile", select_profile)
@@ -256,15 +207,25 @@ def test_file_input_prepares_without_workspace_structure(tmp_path, monkeypatch, 
     monkeypatch.setattr(
         QMessageBox, "critical", lambda _parent, _title, message: pytest.fail(message),
     )
-    assert custom_flow.edit_custom_parameters(
-        controller, history, None, InputParameters.for_task("SCF"),
-        input_directory=tmp_path,
-    )
+    if guided:
+        # Exercise the entire task selection flow with no workspace structure,
+        # not a stub that stops before the input editor.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(custom_flow, "TaskChooserDialog", lambda *a, **kw: SimpleNamespace(
+            exec=lambda: QDialog.DialogCode.Accepted, selected_task="SCF",
+        ))
+        assert "CONTROL.POTFIL" in custom_flow.calculation_unavailable_reason(
+            controller, InputParameters.for_task("SCF"),
+        )
+        assert custom_flow.choose_custom_task(controller, history, None, dataset_default_mode="empty")
+    else:
+        assert custom_flow.edit_custom_parameters(
+            controller, history, None, InputParameters.for_task("SCF"), input_directory=tmp_path,
+        )
     assert len(prepared_files) == 1
     assert controller.atoms is None
     assert controller.input_parameters is None
     assert all(path.read_bytes() == content for path, content in original.items())
-
 
 
 def test_file_input_keeps_working_dialog_until_editor_is_prepared(tmp_path, monkeypatch):
@@ -300,7 +261,8 @@ def test_file_input_keeps_working_dialog_until_editor_is_prepared(tmp_path, monk
             controller, recent, parent, parsed,
         )
         assert options["prepared_dialog"] is prepared
-        assert not parent.findChild(_ModalTaskDialog).isVisible()
+        waiting = parent.findChild(_ModalTaskDialog)
+        assert waiting is None or not waiting.isVisible()
         events.append("edit")
         return True
 
@@ -310,6 +272,7 @@ def test_file_input_keeps_working_dialog_until_editor_is_prepared(tmp_path, monk
         events.append("refresh")
 
     recent.changed.connect(refresh)
+    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, message: pytest.fail(message))
     monkeypatch.setattr(custom_flow.InputParameters, "from_file", staticmethod(read))
     monkeypatch.setattr(custom_flow, "_custom_input_dialog", build)
     monkeypatch.setattr(custom_flow, "edit_custom_parameters", edit)
@@ -317,24 +280,6 @@ def test_file_input_keeps_working_dialog_until_editor_is_prepared(tmp_path, monk
     assert custom_flow.load_custom_input(controller, recent, parent, path)
     assert events == ["read", "build", "refresh", "edit"]
     assert recent.paths("input") == (str(path),)
-
-
-def test_cli_input_uses_standalone_editor_and_not_workspace_document(tmp_path, monkeypatch):
-    _app()
-    gui = GuiApplication(recent_files_path=tmp_path / "recent.json")
-    path = tmp_path / "input.inp"
-    path.write_text("not actually parsed", encoding="utf-8")
-    calls = []
-    monkeypatch.setattr(
-        custom_flow, "load_custom_input",
-        lambda controller, history, parent, input_path, **kwargs: (
-            calls.append((controller, history, parent, input_path)) or True
-        ),
-    )
-    assert gui.open_startup_selection("input", str(path))
-    assert calls == [(gui.controller, gui.recent_files, gui.create_workflow_window(), path)]
-    assert gui.controller.input_parameters is None
-    gui.create_workflow_window().close()
 
 
 def test_expert_input_supports_independent_save_and_calculation_reason(tmp_path, monkeypatch):
@@ -349,45 +294,49 @@ def test_expert_input_supports_independent_save_and_calculation_reason(tmp_path,
     assert not dialog.ok_btn.isEnabled()
     assert "No structure loaded" in dialog.ok_btn.toolTip()
     assert dialog.save_btn.isEnabled()
+    validated = []
+    validate = InputParameters.validate
+    def observe(parameters, why="save", **kwargs):
+        if why == "setup":
+            validated.append(parameters)
+        return validate(parameters, why, **kwargs)
+    monkeypatch.setattr(InputParameters, "validate", observe)
+    original = dialog.dataset_editor.edit.text()
+    dialog.session.set_value(("CONTROL", "DATASET"), "new-dataset")
+    assert dialog.dataset_editor.edit.text() == "new-dataset"
+    dialog.session.undo_stack.undo()
+    assert dialog.dataset_editor.edit.text() == original
+    assert len(validated) == 2 and validated[-1] is dialog.session.working_parameters
+    validated.clear()
+    monkeypatch.setattr(dialog, "_commit_pending", lambda: True)
+    dialog._on_ok()
+    assert validated == [dialog.session.working_parameters]
+    assert dialog.result() == 0
     from ase2sprkkr_gui.gui.flows import input_parameters as input_flows
     target = tmp_path / "expert_scf.inp"
     monkeypatch.setattr(input_flows.QFileDialog, "getSaveFileName",
                         lambda *_args, **_kwargs: (str(target), ""))
+    saved = []
+    save = expert_input.choose_and_save_input_parameters
+
+    def observe_save(params, parent, **options):
+        saved.append(params)
+        assert parent is dialog
+        return save(params, parent, **options)
+
+    monkeypatch.setattr(expert_input, "choose_and_save_input_parameters", observe_save)
+    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, message: pytest.fail(message))
     dialog.save_btn.click()
+    assert len(saved) == 1 and saved[0] is not dialog.session.working_parameters
     assert target.is_file()
     assert dialog.recent_files.paths("input") == (str(target.resolve()),)
     assert dialog.result() == 0
+    incomplete = dialog.session.result()
+    incomplete.ENERGY.SPLITSS.set(True)
+    dialog.session.replace_parameters(incomplete)
+    reason = dialog.ok_btn.toolTip()
+    assert "ENERGY.GRID" in reason and "ENERGY.NE" in reason
     dialog.close()
-
-def test_expert_schema_load_accepts_task_switch_but_guided_restricts_it(
-    tmp_path, monkeypatch,
-):
-    from ase2sprkkr_gui.gui.input_parameters.session import create_input_parameters_session
-    from ase2sprkkr_gui.gui.flows import input_parameters as input_flows
-
-    _app()
-    source = InputParameters.for_task("BSFEK")
-    new_task = InputParameters.for_task("BSFKK")
-    path = tmp_path / "task.inp"
-    monkeypatch.setattr(
-        input_flows.InputParameters, "from_file", lambda _path: new_task,
-    )
-    session = create_input_parameters_session(source)
-    assert input_flows.load_input_parameters(session, path, None)
-    assert session.working_parameters.task_name == "BSFKK"
-
-    guided_session = create_input_parameters_session(source)
-    errors = []
-    monkeypatch.setattr(
-        input_flows.QMessageBox, "critical",
-        lambda _parent, _title, message: errors.append(message),
-    )
-    assert not input_flows.load_input_parameters(
-        guided_session, path, None, compatible_tasks=("BSFEK",),
-    )
-    assert guided_session.working_parameters.task_name == "BSFEK"
-    assert "Expected BSFEK" in errors[0]
-
 
 def test_native_2d_applicability_uses_registered_task_metadata():
     from ase2sprkkr.sprkkr.build import semiinfinite_system
@@ -404,6 +353,3 @@ def test_native_2d_applicability_uses_registered_task_metadata():
     bulk_choices = {row.name: row for row in task_metadata.task_choices(bulk)}
     assert bulk_choices["CHILANDAU"].applicable == "Yes"
     assert bulk_choices["BONDING"].applicable == "No"
-
-
-

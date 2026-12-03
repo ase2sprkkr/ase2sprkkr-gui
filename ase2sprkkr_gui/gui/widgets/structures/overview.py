@@ -19,8 +19,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ase2sprkkr import SPRKKRAtoms
-from ase2sprkkr.potentials.potentials import PeriodicPotential
+from ase2sprkkr import PeriodicPotential, SPRKKRAtoms
 from ase2sprkkr.sprkkr.embedding import EMBEDDING_HOST, host_atoms
 from ase2sprkkr_gui.gui.presentation import structure_kind_label
 from ase2sprkkr_gui.gui.misc.colors import blend
@@ -42,8 +41,7 @@ _CELL_CORNERS = np.array(
 def _host_status(host) -> str | None:
     if not isinstance(host, PeriodicPotential):
         return None
-    status = host.SCF_INFO.SCFSTATUS()
-    return str(status).strip().upper() if status is not None else None
+    return host.atoms.sprkkr_scf.get("SCFSTATUS", "START")
 
 
 def _periodicity(atoms) -> str:

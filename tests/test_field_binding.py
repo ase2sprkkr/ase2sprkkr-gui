@@ -11,48 +11,9 @@ from ase2sprkkr_gui.gui.input_parameters.field_binding import (
     sequence_item_binding,
 )
 from ase2sprkkr_gui.gui.input_parameters.session import InputParametersSession
-from ase2sprkkr_gui.gui.input_parameters.single_site_contour import SingleSiteContourPlugin
 from ase2sprkkr_gui.gui.input_parameters.specs.schema import FieldPlacement, field
 
-
-def _secondary_ne_binding(session):
-    placement = field(
-        "ENERGY",
-        "NE",
-        "Single-site energy points",
-        "integer",
-        index=1,
-    )
-    return create_field_binding(session, placement, "energy")
-
-
-def _contour_session():
-    return InputParametersSession(
-        InputParameters.create("scf"),
-        plugins=(SingleSiteContourPlugin(),),
-    )
-
-
-def test_indexed_field_binding_preserves_other_components_and_displays_dormant_mesh():
-    session = _contour_session()
-    session.set_value(("ENERGY", "SPLITSS"), True)
-    before = list(session.value(("ENERGY", "NE")))
-    binding = _secondary_ne_binding(session)
-
-    binding.set_value(87)
-
-    assert list(session.value(("ENERGY", "NE"))) == [before[0], 87]
-
-
-    session.set_value(("ENERGY", "SPLITSS"), False)
-    history_count = session.undo_stack.count()
-
-    state = binding.read()
-
-    assert state.value == 87
-    assert len(session.result().ENERGY.NE()) == 1
-    assert session.undo_stack.count() == history_count
-
+from gui_test_support import contour_session as _contour_session, secondary_ne_binding as _secondary_ne_binding, install_grammar
 
 def test_binding_reads_plugin_result_and_tracks_undo_redo_and_other_editors():
     path = ("SCF", "NITER")
@@ -137,12 +98,7 @@ def test_array_item_projection_preserves_siblings_and_numpy_type():
 
     assert binding.model_value_from(session.working_parameters) == before[0]
     assert binding.value_type is root.value_type.type
-    candidate = session.result()
-    binding.replace_in(candidate, 41)
-    assert candidate.ENERGY.NE()[0] == 41
-    assert np.array_equal(session.value(path), before)
-    assert session.undo_stack.count() == 0
-    binding.set_value(41)
+    binding.update_value(lambda value: value + (41 - before[0]), text="Change first point")
 
     after = session.value(path)
     assert isinstance(after, np.ndarray)
@@ -157,8 +113,7 @@ def test_sequence_projection_preserves_sequence_type(monkeypatch, named):
     option = parameters.SCF.NITER
     names = ("count", "energy", "mode") if named else ()
     sequence_type = Sequence(Integer(), Real(), Keyword("A", "B"), **({"names": names} if named else {}))
-    monkeypatch.setattr(option._definition, "type", sequence_type)
-    monkeypatch.setattr(option._definition, "grammar_type", sequence_type)
+    install_grammar(monkeypatch, option, sequence_type)
     initial = sequence_type.convert([3, 2.5, "A"]) if named else (3, 2.5, "A")
     option.set(initial)
     session = InputParametersSession(parameters)

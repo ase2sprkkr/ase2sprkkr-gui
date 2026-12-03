@@ -1,9 +1,14 @@
 """Incomplete native output remains inspectable without inventing parsed data."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
-from kkrunner import RunManager, RunState, RunStore
-from kkrunner.files import FileEntry, FileManifest
+from kkrunner import RunFileState, RunManager, RunState, RunStore
+from kkrunner.execution import FailurePhase
+from kkrunner.files import FileManifest
+from kkrunner.files.availability import capture_local_manifest
+from kkrunner.runs import RunRecord
 
 from ase2sprkkr.outputs import OutputOnlyResult
 from ase2sprkkr_gui.gui.application.result_presentation import present_result
@@ -14,65 +19,40 @@ def failed_run(tmp_path):
     output = tmp_path / "crashed.out"
     output.write_text("VERSION SPR-KKR\nSCF iteration 1\n", encoding="utf-8")
     manager = RunManager(RunStore(tmp_path / "runs"))
-    record = manager.new_record(
-        directory=tmp_path, run_id="run",
-        metadata={"ase2sprkkr": {"task": "SCF"}},
-        files=FileManifest(stdout=FileEntry(local_path=str(output))),
+    record = RunRecord.new(
+        directory=tmp_path, metadata={"ase2sprkkr": {"task": "SCF"}},
+        files=capture_local_manifest(FileManifest.from_declarations(output_file=output)),
     )
-    manager.store.save(record)
-    record = manager.complete(
-        record, state=RunState.FAILED, return_code=139, artifacts_available=True,
-    )
+    record = manager.store.save(replace(
+        record, state=RunState.FAILED, file_state=RunFileState.DONE,
+        failure_phase=FailurePhase.EXECUTION, return_code=139,
+    ))
     return manager, record
 
 
-def test_persistent_source_requests_backend_fallback(failed_run, make_job_source, monkeypatch):
+@pytest.mark.parametrize("error", [None, ValueError("Bug"), EOFError("Truncated")])
+def test_output_only_result_and_backend_error_forwarding(failed_run, make_job_source, monkeypatch, error):
     manager, record = failed_run
+    result = OutputOnlyResult(record, EOFError("Unexpected end of output"))
+
+    def load_backend(owner, run_id, *, allow_unparsed=False):
+        assert (owner, run_id, allow_unparsed) == (manager, record.id, True)
+        if error is not None:
+            raise error
+        return result
+
+    monkeypatch.setattr("ase2sprkkr_gui.gui.application.persistent_jobs.load_project_result", load_backend)
     source = make_job_source(manager)
-    expected = OutputOnlyResult(record, EOFError("Unexpected end of output"))
-    seen = []
-
-    def load_backend(manager, run_id, *, allow_unparsed=False):
-        seen.append((manager, run_id, allow_unparsed))
-        return expected
-
-    monkeypatch.setattr(
-        "ase2sprkkr_gui.gui.application.persistent_jobs.load_project_result",
-        load_backend,
-    )
-    result = source.load_result("run")
-    assert result is expected
-    assert seen == [(manager, "run", True)]
-
-    assert result.task_name == "scf"
-    assert result.return_code == 139
-    assert not result.produces_potential
-    assert result.input_parameters is None
-    assert tuple(result.output_values) == ("output",)
-    output = result.output_values["output"]
-    assert output.path() == record.files.output_file
-    assert "open" in output.actions()
-    assert "plot" not in output.actions()
-
+    if error is not None:
+        with pytest.raises(type(error)) as caught:
+            source.load_result(record.id)
+        assert caught.value is error
+        return
+    assert source.load_result(record.id) is result
     presentation = present_result(result)
     assert len(presentation.values) == 1
     assert presentation.values[0].name == "Output file"
+    assert str(presentation.values[0].value.path()) == record.files.outputs.stdout.local_path
+    assert "open" in presentation.values[0].actions and "plot" not in presentation.values[0].actions
     assert "captured output file only" in presentation.file_warning
     assert "Unexpected end of output" in presentation.file_warning
-
-
-@pytest.mark.parametrize("error", [ValueError("Bug"), EOFError("Truncated")])
-def test_persistent_source_does_not_translate_backend_errors(failed_run, make_job_source, monkeypatch, error):
-    manager, record = failed_run
-
-    def load_backend(_manager, _run_id, *, allow_unparsed=False):
-        assert allow_unparsed
-        raise error
-
-    monkeypatch.setattr(
-        "ase2sprkkr_gui.gui.application.persistent_jobs.load_project_result",
-        load_backend,
-    )
-    with pytest.raises(type(error)) as caught:
-        make_job_source(manager).load_result(record.id)
-    assert caught.value is error

@@ -1,11 +1,5 @@
 from __future__ import annotations
 
-import os
-from types import SimpleNamespace
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
-
 from ase import Atoms
 from ase2sprkkr import SPRKKRAtoms
 from ase2sprkkr.input_parameters.input_parameters import InputParameters
@@ -29,9 +23,7 @@ def _scf_atoms(status="CONVERGED"):
         Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True),
         symmetry=False,
     )
-    atoms._potential = SimpleNamespace(
-        SCF_INFO=SimpleNamespace(SCFSTATUS=lambda: status)
-    )
+    atoms.sprkkr_scf["SCFSTATUS"] = status
     return atoms
 
 
@@ -39,26 +31,42 @@ def test_guided_registry_integrates_with_backend_definitions():
     definitions = guided_task_definitions()
     assert definitions
     assert len({definition.backend_task for definition in definitions}) == len(definitions)
+    bsf = guided_task_definition("bsf")
+    assert bsf.backend_task == "bsfek" and bsf.backend_tasks == ("bsfek", "bsfkk")
+    for task in bsf.backend_tasks:
+        assert guided_task_definition(task) is bsf and bsf.accepts_backend_task(task.upper())
+
+    from ase2sprkkr_gui.gui.input_parameters.specs.schema import FieldRole
 
     for definition in definitions:
-        for backend_task in definition.backend_tasks:
-            parameters = InputParameters.create(backend_task)
-            assert parameters.task_name.lower() == backend_task
-            for is_2d in ((False, True) if backend_task == definition.backend_task else (False,)):
-                for path in definition.build_spec(is_2d=is_2d).all_paths():
-                    resolve_option(parameters, path)
-
-
-def test_bsf_guided_family_uses_concrete_backend_tasks():
-    definition = guided_task_definition("bsf")
-
-    assert definition.backend_task == "bsfek"
-    assert definition.backend_tasks == ("bsfek", "bsfkk")
-    assert guided_task_definition("bsfek") is definition
-    assert guided_task_definition("bsfkk") is definition
-    assert definition.accepts_backend_task("BSFEK")
-    assert definition.accepts_backend_task("BSFKK")
-
+        parameters = [InputParameters.create(task) for task in definition.backend_tasks]
+        assert [p.task_name.lower() for p in parameters] == list(definition.backend_tasks)
+        for is_2d in (False, True):
+            spec = definition.build_spec(is_2d=is_2d)
+            paths = set(spec.all_paths())
+            primary = spec.primary_pages()
+            mirrors = [field.path for page in spec.pages for group in page.groups
+                       for field in group.fields if field.role is FieldRole.MIRROR]
+            assert mirrors and all(path in primary for path in mirrors)
+            for p in parameters[:1] if is_2d else parameters:
+                for path in paths:
+                    resolve_option(p, path)
+            if definition is guided_task_definition("scf") and not is_2d:
+                assert len(paths) >= 60
+                assert {
+                    ("CONTROL", "KRWS"),
+                    ("SCF", "MIXOP"),
+                    ("SCF", "QION"),
+                    ("SCF", "MSPIN"),
+                    ("CPA", "NITER"),
+                    ("TAU", "NKMIN"),
+                    ("TAU", "NSHLCLU"),
+                    ("ENERGY", "EMIN"),
+                    ("MODE", "MDIR"),
+                    ("MODE", "UEFF"),
+                    ("STRCONST", "RMAX"),
+                    ("CONTROL", "FSOHFF"),
+                } <= paths
 
 
 def test_guided_workflow_stages_are_presentation_metadata():
@@ -72,7 +80,7 @@ def test_guided_workflow_stages_are_presentation_metadata():
     )
 
 
-def test_run_calculation_does_not_apply_guided_stage_policy(monkeypatch, tmp_path):
+def test_run_calculation_does_not_apply_guided_stage_policy(tmp_path, captured_run_windows):
     controller = WorkspaceController(
         WorkspaceState(
             atoms=_scf_atoms(),
@@ -86,24 +94,6 @@ def test_run_calculation_does_not_apply_guided_stage_policy(monkeypatch, tmp_pat
     assert controller.scf_status() == "START"
     assert controller.can_calculate()
 
-    class RunWindow:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            self.shown = False
-            self.started = False
-            self.closed = False
-
-        def show(self):
-            self.shown = True
-
-        def start(self):
-            self.started = True
-
-        def close(self):
-            self.closed = True
-
-    monkeypatch.setattr(calculation_flow, "SprkkrRunWindow", RunWindow)
-
     window = calculation_flow.run_calculation(
         controller,
         RecentFiles(tmp_path / "recent.json"),
@@ -114,6 +104,6 @@ def test_run_calculation_does_not_apply_guided_stage_policy(monkeypatch, tmp_pat
     assert window is not None
     assert window.shown
     assert window.started
-    assert not window.closed
-    assert window.kwargs["request"].input_parameters.task_name.lower() == "torque"
+    assert len(captured_run_windows) == 1
+    assert captured_run_windows[0]["request"].input_parameters.task_name.lower() == "torque"
 

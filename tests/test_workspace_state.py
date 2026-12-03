@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 from ase import Atoms
 from ase.build import bulk
 from ase2sprkkr import SPRKKRAtoms
@@ -9,20 +7,16 @@ from ase2sprkkr_gui.gui.application.workspace import (
     Generation,
     OptimisticLocked,
     StructureState,
-    WorkspaceState,
 )
 
 
-def _scf_atoms(status=None, *, converged=False):
+def _scf_atoms(status=None):
     atoms = SPRKKRAtoms.promote_ase_atoms(
         Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True),
         symmetry=False,
     )
-    atoms.sprkkr_is_scf_converged = lambda: converged
     if status is not None:
-        atoms._potential = SimpleNamespace(
-            SCF_INFO=SimpleNamespace(SCFSTATUS=lambda: status)
-        )
+        atoms.sprkkr_scf["SCFSTATUS"] = status
     return atoms
 
 
@@ -44,36 +38,25 @@ def test_optimistic_locked_changes_only_for_current_generation():
 
 
 def test_structure_kind_is_derived_from_structure_state_atoms():
-    state = StructureState()
-    assert state.structure_kind() is None
-
-    state = StructureState(Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True))
-    assert state.structure_kind() == "3d"
-
-    state = StructureState(semiinfinite_system(bulk("Fe", "bcc", a=2.8), (0, 0)))
-    assert state.structure_kind() == "2d"
-
-    state = StructureState(
-        Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=(True, False, False))
-    )
-    assert state.structure_kind() == "unknown"
+    for atoms, expected in (
+        (None, None),
+        (Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True), "3d"),
+        (semiinfinite_system(bulk("Fe", "bcc", a=2.8), (0, 0)), "2d"),
+        *((Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=pbc), "unknown")
+          for pbc in ((False, False, False), (True, False, False), (True, True, False))),
+    ):
+        from ase2sprkkr_gui.physics.lattice import detect_structure_kind
+        assert StructureState(atoms).structure_kind() == detect_structure_kind(atoms) == expected
 
 
-def test_scf_status_and_convergence_are_derived_separately():
-    state = StructureState(_scf_atoms("ITR-L-BULK"))
-    assert state.scf_status() == "ITR-L-BULK"
-    assert not state.is_scf_converged()
-
-    state = StructureState(_scf_atoms(" START ", converged=True))
-    assert state.scf_status() == "START"
-    assert state.is_scf_converged()
-
-    state = StructureState(_scf_atoms(converged=True))
-    assert state.scf_status() is None
-    assert state.is_scf_converged()
-
-    state = StructureState(Atoms("Fe"))
-    assert state.scf_status() is None
-    assert not state.is_scf_converged()
-
-
+def test_scf_status_and_convergence_come_from_atoms_without_a_potential():
+    for atoms, status, converged in (
+        (_scf_atoms("ITR-L-BULK"), "ITR-L-BULK", False),
+        (_scf_atoms("CONVERGED"), "CONVERGED", True),
+        (_scf_atoms(), "START", False),
+        (Atoms("Fe"), None, False),
+    ):
+        state = StructureState(atoms)
+        assert state.scf_status() == status
+        assert state.is_scf_converged() is converged
+        assert state.potential is None

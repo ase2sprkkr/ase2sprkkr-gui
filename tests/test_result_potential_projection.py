@@ -1,113 +1,21 @@
 from __future__ import annotations
 
-import pytest
-
 from pathlib import Path
-from types import SimpleNamespace
 
 
 from ase import Atoms
+from kkrunner.files import FileVersion
 
+from gui_test_support import display_result as _result, result_widget as _widget, set_result_store as _set_store, add_result
+
+from ase2sprkkr_gui.gui.application.result_loading import LoadedResult
 from ase2sprkkr_gui.gui.application.operation_results import EmptySpheresResult
 from ase2sprkkr_gui.gui.application.result_presentation import present_result_tree
 from ase2sprkkr_gui.gui.application.result_store import ResultStore
 from ase2sprkkr_gui.gui.application.workspace import EmptySpheresState
-from ase2sprkkr_gui.gui.widgets.result_actions import ResultActionsWidget
 
 
-class _Value:
-    info = ""
-
-    def __init__(self, name: str):
-        self.display_name = name
-
-    def value_label(self) -> str:
-        return self.display_name
-
-    @staticmethod
-    def actions() -> tuple[str, ...]:
-        return ()
-
-
-def _result(task: str, name: str, *, produces_potential: bool | None = None):
-    if produces_potential is None:
-        produces_potential = task.lower() == "scf"
-    return SimpleNamespace(
-        task_name=task,
-        produces_potential=produces_potential,
-        output_file=f"{name}.out",
-        output_values={"value": _Value(name)},
-    )
-
-
-def _widget() -> ResultActionsWidget:
-    return ResultActionsWidget(
-        lambda _value, _action: None,
-        show_values_without_actions=True,
-    )
-
-
-def _set_store(widget: ResultActionsWidget, store: ResultStore) -> None:
-    widget.set_model(
-        present_result_tree(
-            store,
-            current_structure_id=None,
-            current_state_id=None,
-        )
-    )
-
-
-def test_empty_spheres_breaks_potential_source_provenance():
-    store = ResultStore()
-    structure_id, root = store.new_structure_state(Atoms("Fe"), potential_path=None)
-    scf = store.add_result(
-        _result("scf", "scf"),
-        structure_id=structure_id,
-        input_state_id=root,
-        input_parameters=object(),
-        directory="run",
-        output_atoms=Atoms("Fe"),
-        output_potential_path="Fe.pot",
-    )
-    scf_state = scf.output_state_id
-    assert scf_state is not None
-    assert store.potential_source_result(scf_state) is None
-
-    empty_spheres_state = EmptySpheresState(count=1)
-    empty_spheres = store.add_result(
-        EmptySpheresResult(found=1),
-        structure_id=structure_id,
-        input_state_id=scf_state,
-        input_parameters={},
-        directory="run",
-        output_atoms=Atoms("FeX"),
-        output_potential_path=None,
-        output_empty_spheres=empty_spheres_state,
-    )
-    empty_state = empty_spheres.output_state_id
-    assert empty_state is not None
-    assert store.state(empty_state).empty_spheres == empty_spheres_state
-    assert store.potential_source_result(empty_state) is None
-
-    dos = store.add_result(
-        _result("dos", "dos"),
-        structure_id=structure_id,
-        input_state_id=empty_state,
-        input_parameters=object(),
-        directory="run",
-    )
-
-    widget = _widget()
-    _set_store(widget, store)
-    structure = widget._selector.topLevelItem(0)
-    labels = [structure.child(i).text(0).split(" — ", 1)[0] for i in range(3)]
-    assert labels == ["SCF", "Empty spheres", "DOS"]
-    assert structure.child(0).childCount() == 0
-    assert widget._find_result_item(dos.id).parent() is structure
-    widget.close()
-
-
-def test_explicit_potential_replacement_does_not_inherit_old_source(tmp_path):
+def test_empty_spheres_and_explicit_replacement_preserve_only_valid_provenance(tmp_path):
     first = tmp_path / "first.pot"
     first.write_text("first")
     external = tmp_path / "external.pot"
@@ -115,26 +23,46 @@ def test_explicit_potential_replacement_does_not_inherit_old_source(tmp_path):
 
     store = ResultStore()
     structure_id, root = store.new_structure_state(Atoms("Fe"), potential_path=None)
-    scf = store.add_result(
-        _result("scf", "scf"),
-        structure_id=structure_id,
-        input_state_id=root,
-        input_parameters=object(),
-        directory="run",
-        output_atoms=Atoms("Fe"),
-        output_potential_path=str(first),
+    scf = add_result(store,
+        LoadedResult(_result("not-scf", "scf", produces_potential=True), atoms=Atoms("Fe"), potential_path=first, parsed_potential_version=FileVersion.capture(first)),
+        root, input_parameters=object(), directory="run",
     )
     scf_state = scf.output_state_id
     assert scf_state is not None
     assert store.potential_source_result(scf_state) is scf
+    unchanged = store.add_result(
+        LoadedResult(EmptySpheresResult(found=0)),
+        input_state_id=scf_state, input_parameters={}, directory="run",
+        output_empty_spheres=EmptySpheresState(count=0),
+    ).output_state_id
+    assert store.potential_source_result(unchanged) is scf
+    assert store.state(unchanged).potential_version == store.state(scf_state).potential_version
 
     replacement = store.new_child_state(
-        scf_state,
+        unchanged,
         potential_path=str(external),
+        potential_version=FileVersion.capture(external),
     )
 
     assert store.state(replacement).potential_path == str(external)
     assert store.potential_source_result(replacement) is None
+
+    empty_spheres_state = EmptySpheresState(count=1)
+    empty_spheres = store.add_result(
+        LoadedResult(EmptySpheresResult(found=1), atoms=Atoms("FeX")),
+        input_state_id=scf_state, input_parameters={}, directory="run",
+        output_empty_spheres=empty_spheres_state,
+    )
+    empty_state = empty_spheres.output_state_id
+    assert store.state(empty_state).empty_spheres == empty_spheres_state
+    assert store.potential_source_result(empty_state) is None
+    dos = add_result(store, LoadedResult(_result("dos", "dos")), empty_state, directory="run")
+    widget = _widget()
+    _set_store(widget, store)
+    structure = widget._selector.topLevelItem(0)
+    assert widget._find_result_item(dos.id).parent() is structure
+    assert widget._find_result_item(empty_spheres.id).parent() is structure
+    widget.close()
 
 
 def test_native_result_using_imported_scf_stays_under_import_directory(tmp_path):
@@ -143,25 +71,18 @@ def test_native_result_using_imported_scf_stays_under_import_directory(tmp_path)
     potential = Path(directory) / "Fe.pot"
     potential.parent.mkdir()
     potential.write_text("potential")
-    imported_scf = store.add_external_result(
-        _result("scf", "imported"),
-        atoms=Atoms("Fe"),
-        input_parameters=object(),
-        directory=directory,
-        output_path=Path(directory) / "scf.out",
-        potential_path=potential,
+    imported_scf = add_result(store,
+        LoadedResult(_result("scf", "imported"), atoms=Atoms("Fe"), potential_path=potential, parsed_potential_version=FileVersion.capture(potential)),
+        imported=True, input_parameters=object(), directory=directory,
     )
     state_id = imported_scf.output_state_id
     assert state_id is not None
     assert imported_scf.imported
     assert store.potential_source_result(state_id) is imported_scf
 
-    dos = store.add_result(
-        _result("dos", "native"),
-        structure_id=imported_scf.structure_id,
-        input_state_id=state_id,
-        input_parameters=object(),
-        directory="new-run",
+    dos = add_result(store,
+        LoadedResult(_result("dos", "native")),
+        state_id, input_parameters=object(), directory="new-run",
     )
 
     widget = _widget()
@@ -176,10 +97,18 @@ def test_native_result_using_imported_scf_stays_under_import_directory(tmp_path)
     assert scf_item.childCount() == 1
     assert scf_item.child(0).text(0).startswith("DOS")
     assert widget._find_result_item(dos.id).parent() is scf_item
-    visible_structure, visible_state = store.new_structure_state(Atoms("Fe"), potential_path=None)
-    store.add_result(_result("dos", "visible"), structure_id=visible_structure,
-                     input_state_id=visible_state, input_parameters=object(), directory="visible-run")
+
+    visible_structure, visible_state = store.new_structure_state(
+        Atoms("Fe"),
+        potential_path=None,
+    )
+    add_result(store,
+        LoadedResult(_result("dos", "visible")),
+        visible_state, input_parameters=object(), directory="visible-run",
+    )
+
     _set_store(widget, store)
+
     assert widget._selector.topLevelItemCount() == 2
     assert widget._selector.topLevelItem(0).text(0) == "Fe"
     assert widget._selector.topLevelItem(1).text(0) == directory
@@ -201,13 +130,9 @@ def _import_scf_and_dos(
     imported = {}
 
     def add(task, name, potential):
-        return store.add_external_result(
-            _result(task, name),
-            atoms=Atoms("Fe"),
-            input_parameters=None,
-            directory=str(directory),
-            output_path=directory / f"{name}.out",
-            potential_path=potential,
+        return add_result(store,
+            LoadedResult(_result(task, name), atoms=Atoms("Fe"), potential_path=potential, parsed_potential_version=FileVersion.capture(potential)),
+            imported=True, directory=str(directory),
         )
 
     entries = [
@@ -223,29 +148,20 @@ def _import_scf_and_dos(
     return store, imported
 
 
-@pytest.mark.parametrize("case", ["matching", "reverse", "unrelated", "ambiguous"])
-def test_imported_dos_nests_only_under_unambiguous_matching_scf(tmp_path, case):
-    kwargs = {"reverse": case == "reverse", "second_scf": case == "ambiguous"}
-    if case == "unrelated":
-        kwargs["dos_contents"] = "the SCF input, not its output"
-    store, imported = _import_scf_and_dos(tmp_path, **kwargs)
-    widget = _widget()
-    _set_store(widget, store)
-    assert widget._selector.topLevelItemCount() == 1
-    directory = widget._selector.topLevelItem(0)
-    scf_item = widget._find_result_item(imported["scf"].id)
-    dos_item = widget._find_result_item(imported["dos"].id)
-    assert scf_item.parent() is directory
-    if case in ("matching", "reverse"):
-        assert directory.childCount() == 1
-        assert dos_item.parent() is scf_item
-    else:
-        assert directory.childCount() == (3 if case == "ambiguous" else 2)
-        assert dos_item.parent() is directory
-    if case == "matching":
-        (tmp_path / "New" / "Fe2.pot_new").write_text("different calculation", encoding="utf-8")
-        after = present_result_tree(store, current_structure_id=None, current_state_id=None).roots[0]
-        assert {node.result_id for node in after.children} == {imported["scf"].id, imported["dos"].id}
-    widget.close()
+def test_imported_results_do_not_infer_execution_lineage(tmp_path):
+    for index, options in enumerate(({}, {"reverse": True},
+                                    {"dos_contents": "different"}, {"second_scf": True})):
+        store, imported = _import_scf_and_dos(tmp_path / str(index), **options)
 
+        def tree():
+            return present_result_tree(
+                store, current_structure_id=None, current_state_id=None,
+            ).roots[0]
 
+        before = tree()
+        assert {node.result_id for node in before.children} == {
+            record.id for record in imported.values()
+        }
+        assert all(not node.children for node in before.children)
+        (tmp_path / str(index) / "New" / "Fe2.pot_new").write_text("replacement")
+        assert tree() == before

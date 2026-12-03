@@ -11,7 +11,6 @@ from ase2sprkkr_gui.gui.application.config import config_home
 from ase2sprkkr_gui.gui.application.recent_files import (
     RecentFiles, default_recent_files_path, find_missing_recent_paths,
 )
-from ase2sprkkr_gui.gui.recent_presentation import recent_path_label
 
 
 def test_gui_config_paths_are_under_ase2sprkkr(tmp_path, monkeypatch):
@@ -27,7 +26,7 @@ def test_gui_config_paths_are_under_ase2sprkkr(tmp_path, monkeypatch):
     assert default_recent_files_path() == config_home() / "recent_files.json"
 
 
-def test_recent_files_store_canonical_absolute_paths(tmp_path, monkeypatch):
+def test_recent_files_canonicalize_saved_and_legacy_paths_and_ignore_corruption(tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir()
     target = work / "Fe.cif"
@@ -36,72 +35,31 @@ def test_recent_files_store_canonical_absolute_paths(tmp_path, monkeypatch):
 
     monkeypatch.chdir(work)
     history.remember("structure", "Fe.cif")
+    alias = work / "alias.cif"
+    try:
+        alias.symlink_to(target)
+    except OSError:
+        pass  # Still exercise relative paths on systems without symlink support.
+    else:
+        history.remember("structure", alias)
     history.remember("structure", target)
 
     assert history.paths("structure") == (str(target.resolve()),)
     data = json.loads(history.path.read_text(encoding="utf-8"))
     assert data["recent_files"]["structure"] == [str(target.resolve())]
 
+    data.pop("last_recent_kind", None)
+    data["recent_files"]["structure"] = ["Fe.cif", str(target)]
+    history.path.write_text(json.dumps(data), encoding="utf-8")
+    restored = RecentFiles(history.path)
+    restored.load()
+    assert restored.paths("structure") == (str(target.resolve()),)
 
-def test_recent_files_snapshot_captures_paths_and_last_kind_together(tmp_path):
-    structure = tmp_path / "Fe.cif"
-    output = tmp_path / "SCF.out"
-    structure.touch()
-    output.touch()
-    history = RecentFiles(tmp_path / "recent.json")
-    history.remember("structure", structure)
-
-    snapshot = history.read_snapshot()
-    history.remember("output", output)
-
-    assert snapshot.paths("structure") == (str(structure.resolve()),)
-    assert snapshot.paths("output") == ()
-    assert snapshot.last_kind == "structure"
-    current = history.read_snapshot()
-    assert current.paths("output") == (str(output.resolve()),)
-    assert current.last_kind == "output"
-
-
-def test_recent_files_load_canonicalizes_legacy_entries(tmp_path, monkeypatch):
-    work = tmp_path / "work"
-    work.mkdir()
-    target = work / "Fe.cif"
-    target.touch()
-    path = tmp_path / "recent.json"
-    path.write_text(
-        json.dumps(
-            {
-                "recent_files": {
-                    "structure": ["Fe.cif", str(target)],
-                    "input": [],
-                    "output": [],
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    monkeypatch.chdir(work)
-    history = RecentFiles(path)
-    history.load()
-
-    assert history.paths("structure") == (str(target.resolve()),)
-
-
-def test_recent_files_resolve_symlink_duplicates(tmp_path):
-    target = tmp_path / "Fe.cif"
-    target.touch()
-    alias = tmp_path / "alias.cif"
-    try:
-        alias.symlink_to(target)
-    except OSError:
-        pytest.skip("symlinks are unavailable on this platform")
-
-    history = RecentFiles(tmp_path / "recent.json")
-    history.remember("structure", alias)
-    history.remember("structure", target)
-
-    assert history.paths("structure") == (str(target.resolve()),)
+    history.path.write_text("{not valid JSON", encoding="utf-8")
+    restored = RecentFiles(history.path)
+    restored.load()
+    assert restored.snapshot == {"structure": (), "input": (), "output": ()}
+    assert restored.last_kind is None
 
 
 def test_recent_file_save_failure_is_logged_but_model_changes(tmp_path, caplog):
@@ -116,22 +74,6 @@ def test_recent_file_save_failure_is_logged_but_model_changes(tmp_path, caplog):
     assert history.paths("structure") == (str(target.resolve()),)
     assert "Failed to save recent files" in caplog.text
 
-
-def test_recent_path_label_is_relative_only_below_base(tmp_path):
-    base = tmp_path / "work"
-    inside = base / "results" / "Fe.out"
-    outside = tmp_path / "other" / "Cu.out"
-
-    assert recent_path_label(inside, base) == str(Path("results") / "Fe.out")
-    assert recent_path_label(outside, base) == str(outside.resolve())
-    assert not recent_path_label(outside, base).startswith("..")
-
-
-def test_recent_path_label_defaults_to_current_directory(tmp_path, monkeypatch):
-    target = tmp_path / "results" / "Fe.out"
-    monkeypatch.chdir(tmp_path)
-
-    assert recent_path_label(target) == str(Path("results") / "Fe.out")
 
 def test_recent_menu_labels_do_not_touch_filesystem(tmp_path, monkeypatch):
     from ase2sprkkr_gui.gui.recent_presentation import recent_menu_items
@@ -148,7 +90,7 @@ def test_recent_menu_labels_do_not_touch_filesystem(tmp_path, monkeypatch):
     assert items[0].tooltip == str(path)
 
 
-def test_background_recent_scan_only_prunes_definitely_missing(tmp_path, monkeypatch):
+def test_background_recent_scan_prunes_only_definitely_missing_and_current_snapshot(tmp_path, monkeypatch):
     existing = tmp_path / "present.cif"
     existing.touch()
     missing = tmp_path / "missing.inp"
@@ -166,37 +108,24 @@ def test_background_recent_scan_only_prunes_definitely_missing(tmp_path, monkeyp
 
     monkeypatch.setattr(Path, "stat", stat_with_network_error)
     snapshot = history.read_snapshot()
-    assert find_missing_recent_paths(snapshot) == {
-        "input": (str(missing),),
-    }
+    obsolete = find_missing_recent_paths(snapshot)
+    assert obsolete == {"input": (str(missing),)}
 
-
-def test_checked_recent_files_cleanup_is_atomic_and_snapshot_guarded(tmp_path):
-    first = tmp_path / "missing-structure.cif"
-    next_file = tmp_path / "later.cif"
-    first_history = RecentFiles(tmp_path / "recent.json")
-    first_history.remember("structure", first)
-    stale_snapshot = first_history.read_snapshot()
-    first_history.remember("structure", next_file)
+    later = tmp_path / "later.cif"
+    later.touch()
+    history.remember("structure", later)
     notifications = []
-    first_history.changed.connect(lambda: notifications.append(True))
+    history.changed.connect(lambda: notifications.append(True))
+    assert not history.remove_known_missing(snapshot, obsolete)
+    assert history.paths("input") == (str(missing),)
+    assert not notifications
 
-    # A slow scan must not remove items from a newer history.
-    assert not first_history.remove_known_missing(
-        stale_snapshot, {"structure": (str(first),)}
-    )
-    assert first_history.paths("structure") == (str(next_file), str(first))
-    assert notifications == []
-
-    current = first_history.read_snapshot()
-    assert first_history.remove_known_missing(
-        current, {"structure": (str(first),)}
-    )
-    assert first_history.paths("structure") == (str(next_file),)
-    assert notifications == [True]
-    assert not first_history.remove_known_missing(
-        current, {"structure": (str(first),)}
-    )
+    current = history.read_snapshot()
+    assert history.remove_known_missing(current, find_missing_recent_paths(current))
+    assert history.paths("input") == ()
+    assert history.paths("structure") == (str(later), str(existing))
+    assert history.paths("output") == (str(inaccessible),)
+    assert not history.remove_known_missing(current, obsolete)
     assert notifications == [True]
 
 
@@ -206,12 +135,18 @@ def test_result_and_potential_history_are_atomic_and_keep_output_primary(tmp_pat
     output.touch()
     potential.touch()
     history = RecentFiles(tmp_path / "recent.json")
+    structure = tmp_path / "Fe.cif"
+    structure.touch()
+    history.remember("structure", structure)
+    snapshot = history.read_snapshot()
     changes = []
     history.changed.connect(lambda: changes.append(history.read_snapshot()))
 
     history.remember_result(output, potential_path=potential)
 
-    assert history.paths("structure") == (str(potential.resolve()),)
+    assert snapshot.paths("structure") == (str(structure.resolve()),)
+    assert snapshot.paths("output") == () and snapshot.last_kind == "structure"
+    assert history.paths("structure") == (str(potential.resolve()), str(structure.resolve()))
     assert history.paths("output") == (str(output.resolve()),)
     assert history.last_kind == "output"
     assert len(changes) == 1

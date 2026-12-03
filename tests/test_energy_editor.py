@@ -1,5 +1,3 @@
-
-
 from io import StringIO
 import pytest
 from PyQt6.QtCore import Qt
@@ -10,58 +8,96 @@ from ase2sprkkr_gui.gui.widgets.input_parameters.energy import EnergyEditor
 from ase2sprkkr_gui.gui.input_parameters.energy import convert_energy
 from ase2sprkkr_gui.gui.dialogs.guided_input import GuidedInputParametersDialog
 from ase2sprkkr_gui.gui.dialogs.expert_input import InputParametersDialog
+from gui_test_support import expert_row
 
 
 def _parameters_for_guided_task(task):
     return InputParameters.create('bsfkk' if task == 'bsf' else task)
 
 
-@pytest.mark.parametrize('task', ['scf', 'bsf', 'dos', 'arpes'])
-def test_open_energy_pair_does_not_change_parameters(application, task):
-    parameters = _parameters_for_guided_task(task)
+@pytest.mark.parametrize('task, mode', [('scf', None), ('bsf', 'KK'), ('bsf', 'EK'), ('dos', None), ('arpes', None)])
+def test_energy_pair_open_and_display_conversion_do_not_change_parameters(application, task, mode):
+    parameters = InputParameters.create('bsfek') if mode == 'EK' else _parameters_for_guided_task(task)
+    if task in ("scf", "dos"):
+        from ase2sprkkr_gui.gui.input_parameters.expert_fields import applicable_expert_fields
+        fields = applicable_expert_fields(parameters)
+        assert ("ENERGY", "EMIN") in fields
+        assert (("ENERGY", "EMAX") in fields) == (task == "dos")
+        if task == "scf":
+            assert {("MODE", "C"), ("MODE", "SOC")} <= set(fields)
+    if mode == 'EK':
+        parameters.ENERGY.NE = [200]
+    value = -.2345678912345
+    if task != 'arpes':
+        parameters.ENERGY.EMIN.set(value)
     dialog = GuidedInputParametersDialog(task, parameters)
     absolute = dialog.editors_for(('ENERGY', 'EMIN'))
-    relative = dialog.editors_for(('ENERGY', 'EMINEV'))
-    assert absolute == relative
-    assert isinstance(absolute[0].control, EnergyEditor)
+    assert absolute == dialog.editors_for(('ENERGY', 'EMINEV'))
+    editor = absolute[-1].control
+    assert isinstance(editor, EnergyEditor)
     assert not dialog.session.is_modified()
     assert dialog.session.undo_stack.count() == 0
-    assert absolute[0].control.relative.isChecked() == (task == 'arpes')
-    assert absolute[0].control.relative.isEnabled() == (task != 'scf')
-    dialog.close()
-
-
-@pytest.mark.parametrize('task', ['scf', 'bsf', 'dos'])
-def test_unit_change_only_converts_display_with_full_precision(application, task):
-    parameters = _parameters_for_guided_task(task)
-    value = -.2345678912345
-    parameters.ENERGY.EMIN.set(value)
-    dialog = GuidedInputParametersDialog(task, parameters)
-    editor = dialog.editors_for(('ENERGY', 'EMIN'))[-1].control
-    for _ in range(3):
-        editor.units.setCurrentText('eV')
-        assert editor.number.value() == pytest.approx(convert_energy(value, 'Ry', 'eV'))
-        assert editor.commit()
+    assert editor.relative.isChecked() == (task == 'arpes')
+    assert editor.relative.isEnabled() == (task != 'scf')
+    if task == 'scf':
+        assert 'absolute' in editor.relative.toolTip()
+    if task == 'arpes':
+        assert editor.number.lineEdit().text() == ''
+        assert editor.number.lineEdit().placeholderText() == 'Default: -8'
         editor.units.setCurrentText('Ry')
+        assert editor.number.lineEdit().text() == ''
+        assert editor.number.lineEdit().placeholderText() != 'Default: -8'
         assert editor.commit()
-    assert dialog.session.value(('ENERGY', 'EMIN')) == value
+        assert not dialog.session.option(('ENERGY', 'EMINEV')).is_set()
+    else:
+        for _ in range(3):
+            editor.units.setCurrentText('eV')
+            assert editor.number.value() == pytest.approx(convert_energy(value, 'Ry', 'eV'))
+            assert editor.commit()
+            editor.units.setCurrentText('Ry')
+            assert editor.commit()
+        assert dialog.session.value(('ENERGY', 'EMIN')) == value
     assert dialog.session.undo_stack.count() == 0
     assert not dialog.session.is_modified()
+    if task in ('dos', 'arpes') or mode == 'EK':
+        target = not editor.relative.isChecked()
+        editor.relative.setChecked(target)
+        for name in ('EMIN', 'EMAX'):
+            assert (dialog.session.value(('ENERGY', name + 'EV')) is not None) == target
+            assert dialog.editors_for(('ENERGY', name))[-1].control.relative.isChecked() == target
+        assert dialog.session.undo_stack.count() == 1
+        dialog.session.undo_stack.undo()
+        assert not dialog.session.is_modified()
+    if task == "scf":
+        imaginary = dialog.editors_for(("ENERGY", "ImE"))[0].control
+        assert isinstance(imaginary, EnergyEditor) and imaginary.relative.isHidden()
+        imaginary.units.setCurrentText("eV")
+        imaginary.number.setValue(.02)
+        assert imaginary.commit()
+        assert float(dialog.session.value(("ENERGY", "ImE")).to_value("eV")) == pytest.approx(.02)
     dialog.close()
 
 
 @pytest.mark.parametrize('unit', ['Ry', 'eV'])
 @pytest.mark.parametrize('relative', [False, True])
-def test_all_unit_reference_combinations_roundtrip(application, unit, relative):
+@pytest.mark.parametrize('expert', [False, True])
+def test_all_unit_reference_combinations_roundtrip(application, unit, relative, expert):
     parameters = InputParameters.create('dos')
     parameters.CONTROL.POTFIL.set('Fe.pot')
-    dialog = GuidedInputParametersDialog('dos', parameters)
-    editor = dialog.editors_for(('ENERGY', 'EMIN'))[-1].control
+    if expert:
+        dialog = InputParametersDialog(parameters)
+        _, editor = expert_row(dialog, 'EMIN / EMINEV')
+        flags = Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive
+        assert not dialog.tree_editor.tree.findItems('EMINEV', flags, 0)
+        assert isinstance(editor, EnergyEditor)
+    else:
+        dialog = GuidedInputParametersDialog('dos', parameters)
+        editor = dialog.editors_for(('ENERGY', 'EMIN'))[-1].control
     editor.units.setCurrentText(unit)
     editor.relative.setChecked(relative)
     editor.number.setValue(-.3)
     assert editor.commit()
-    current = dialog.session.result()
+    current = dialog.parameters() if expert else dialog.session.result()
     target = 'EMINEV' if relative else 'EMIN'
     other = 'EMIN' if relative else 'EMINEV'
     expected = convert_energy(-.3, unit, 'eV' if relative else 'Ry')
@@ -72,18 +108,12 @@ def test_all_unit_reference_combinations_roundtrip(application, unit, relative):
     loaded.read_from_file(StringIO(source))
     assert loaded.ENERGY[target]() == pytest.approx(expected)
     assert loaded.ENERGY[other]() is None
-    dialog.close()
-
-
-def test_imaginary_energy_has_units_without_relative_checkbox(application):
-    dialog = GuidedInputParametersDialog('scf', InputParameters.create('scf'))
-    editor = dialog.editors_for(('ENERGY', 'ImE'))[0].control
-    assert isinstance(editor, EnergyEditor)
-    assert editor.relative.isHidden()
-    editor.units.setCurrentText('eV')
-    editor.number.setValue(.02)
-    assert editor.commit()
-    assert float(dialog.session.value(('ENERGY', 'ImE')).to_value('eV')) == pytest.approx(.02)
+    if relative:
+        editor.relative.setChecked(False)
+        application.processEvents()
+        current = dialog.parameters() if expert else dialog.session.result()
+        assert current.ENERGY.EMIN() == pytest.approx(convert_energy(expected, 'eV', 'Ry'))
+        assert current.ENERGY.EMINEV() is None
     dialog.close()
 
 
@@ -93,11 +123,8 @@ def test_arpes_absolute_bounds_and_relative_defaults(application, expert):
     parameters.CONTROL.POTFIL.set('Fe.pot')
     if expert:
         dialog = InputParametersDialog(parameters)
-        flags = Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive
         def editor_for(name):
-            tree = dialog.tree_editor.tree
-            item, = tree.findItems(f'{name} / {name}EV', flags, 0)
-            return tree.itemWidget(item, 2)
+            return expert_row(dialog, f'{name} / {name}EV')[1]
         current = dialog.parameters
     else:
         dialog = GuidedInputParametersDialog('arpes', parameters)
@@ -135,22 +162,6 @@ def test_arpes_absolute_bounds_and_relative_defaults(application, expert):
     r"ignore:ENERGY\.NE selects BSF-(EK|KK), although BSF-(EK|KK) was requested:"
     r"ase2sprkkr.common.warnings.DataValidityWarning"
 )
-def test_bsf_relative_kk_import_can_switch_to_ek_and_edit_both_references(application):
-    parameters = InputParameters.create('bsfkk')
-    parameters.ENERGY.EMINEV.set(0.)
-    dialog = GuidedInputParametersDialog('bsf', parameters)
-    mode = dialog.editors_for(('ENERGY', 'NE'))[0]
-    with pytest.warns(DataValidityWarning, match=r"ENERGY\.NE selects BSF-EK, although BSF-KK was requested"):
-        mode.control.mode_combo.setCurrentIndex(mode.control.mode_combo.findData('EK'))
-    for name in ('EMIN', 'EMAX'):
-        editor = dialog.editors_for(('ENERGY', name))[-1].control
-        assert editor.relative.isEnabled()
-        editor.relative.setChecked(True)
-        assert dialog.session.value(('ENERGY', name)) is None
-        assert dialog.session.value(('ENERGY', name + 'EV')) is not None
-    dialog.close()
-
-
 @pytest.mark.parametrize('old_upper_bound', [None, -1.0])
 def test_bsfkk_relative_fixed_energy_tracks_hidden_upper_bound(
     application, old_upper_bound
@@ -165,6 +176,17 @@ def test_bsfkk_relative_fixed_energy_tracks_hidden_upper_bound(
         parameters.ENERGY.EMAX.set(old_upper_bound)
 
     parameters.ENERGY.EMIN.set(.5)
+    if old_upper_bound is None:
+        expert = InputParametersDialog(parameters)
+        _, bound = expert_row(expert, 'EMIN / EMINEV')
+        bound.relative.setChecked(True)
+        assert expert.session.undo_stack.count() == 1
+        assert expert.parameters().ENERGY.EMIN() is None
+        assert expert.parameters().ENERGY.EMINEV() is not None
+        expert.session.undo_stack.undo()
+        assert expert.parameters().ENERGY.EMIN() == .5
+        assert expert.parameters().ENERGY.EMINEV() is None
+        expert.close()
     dialog = GuidedInputParametersDialog('bsf', parameters)
     quick, detail = dialog.editors_for(('ENERGY', 'EMIN'))
     editor = quick.control
@@ -200,4 +222,14 @@ def test_bsfkk_relative_fixed_energy_tracks_hidden_upper_bound(
     editor.number.setValue(-0.5)
     assert editor.commit()
     assert dialog.session.working_parameters.ENERGY.EMAXEV() == pytest.approx(-0.5)
+    if old_upper_bound is None:
+        mode = dialog.editors_for(('ENERGY', 'NE'))[0]
+        with pytest.warns(DataValidityWarning, match=r"ENERGY\.NE selects BSF-EK, although BSF-KK was requested"):
+            mode.control.mode_combo.setCurrentIndex(mode.control.mode_combo.findData('EK'))
+        for name in ('EMIN', 'EMAX'):
+            bound = dialog.editors_for(('ENERGY', name))[-1].control
+            assert bound.relative.isEnabled()
+            bound.relative.setChecked(True)
+            assert dialog.session.value(('ENERGY', name)) is None
+            assert dialog.session.value(('ENERGY', name + 'EV')) is not None
     dialog.close()

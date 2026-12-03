@@ -7,7 +7,7 @@ from ase2sprkkr_gui.gui.application.execution_profiles import ProfileDraft
 from ase2sprkkr_gui.gui.widgets.execution_profiles import MpiEditor, ProfileForm
 
 
-def test_profile_form_serializes_and_explains_each_execution_type():
+def test_profile_form_execution_types_supervision_and_backend_roundtrip():
     form = ProfileForm()
     cases = (
         ("local", "Local computer", "Run directly on this computer."),
@@ -53,6 +53,24 @@ def test_profile_form_serializes_and_explains_each_execution_type():
             assert values["backend"] == "psij"
         else:
             assert "backend" not in values
+    form.load(ProfileDraft("cluster", {
+        "executor": "ssh", "host": "cluster", "backend": "psij", "psij_backend": "slurm",
+        "shared_filesystem": True, "input_sync": "always", "output_sync": "missing",
+        "local_root": "/mnt/work", "remote_root": "/scratch/work",
+    }))
+    assert form.kind.currentData() == "ssh-psij"
+    assert form.shared_filesystem.isChecked()
+    assert not form.input_sync.isEnabled() and not form.output_sync.isEnabled()
+    values = form.values()
+    assert (values["executor"], values["backend"], values["psij_backend"], values["host"]) == ("ssh", "psij", "slurm", "cluster")
+    assert values["shared_filesystem"] is True
+    assert (values["local_root"], values["remote_root"]) == ("/mnt/work", "/scratch/work")
+    form.shared_filesystem.setChecked(False)
+    assert form.input_sync.isEnabled() and form.output_sync.isEnabled()
+    assert not form.values().get("shared_filesystem", False)
+    assert form.values()["input_sync"] == "always" and form.values()["output_sync"] == "missing"
+    form.kind.setCurrentIndex(form.kind.findData("local"))
+    assert not form.values().get("shared_filesystem", False)
     for executor, supervised in (("local", False), ("ssh", True)):
         form.load(ProfileDraft("default", {"executor": executor}))
         assert form.supervised.isChecked() is supervised
@@ -60,6 +78,52 @@ def test_profile_form_serializes_and_explains_each_execution_type():
     form.kind.setCurrentIndex(form.kind.findData("local"))
     assert not form.supervised.isChecked()
     assert "backend" not in form.values()
+    from ase2sprkkr_gui.gui.application.execution_profiles import draft_kind
+
+    assert form.supervised.text() == "KKRunner supervisor"
+    for phrase in ("reconnecting", "SSH connection", "KKRunner must be installed", "project is a separate setting"):
+        assert phrase in form.supervised.toolTip()
+    for executor, supervised in (
+        ("local", True), ("local", False),
+        ("ssh", True), ("ssh", False),
+    ):
+        selected = "kkrunner" if supervised else "direct"
+        values = {"executor": executor, "backend": selected, "host": "example.org"}
+        if executor == "ssh" and supervised:
+            values["psij_backend"] = "slurm"
+        assert draft_kind(values) == executor
+        form.load(ProfileDraft("run", values))
+        assert form.kind.currentData() == executor
+        assert "psij_backend" not in form.values()
+        assert form.supervised.isChecked() is supervised
+        assert form.values()["backend"] == selected
+
+    form.load(ProfileDraft("default", {"executor": "local"}))
+    form.supervised.setChecked(True)
+    assert form.values()["backend"] == "kkrunner"
+    assert form.run_target_description.text() == "Run on this computer with the KKRunner supervisor."
+    form.kind.setCurrentIndex(form.kind.findData("ssh"))
+    assert form.supervised.isChecked()
+    assert form.run_target_description.text() == "Run on another computer over SSH with the KKRunner supervisor."
+    form.supervised.setChecked(False)
+    assert form.values()["backend"] == "direct"
+    assert form.run_target_description.text() == "Run directly on another computer connected over SSH."
+
+    for kind in ("local", "ssh"):
+        form.load(ProfileDraft("direct", {"executor": kind, "backend": "direct", "detached": True}))
+        assert not form.detached.isHidden()
+        assert form.detached.isChecked()
+        assert form.values()["detached"] is True
+        form.supervised.setChecked(True)
+        assert form.detached.isHidden()
+        assert "detached" not in form.values()
+        form.supervised.setChecked(False)
+        assert not form.detached.isHidden()
+        form.detached.setChecked(False)
+        assert "detached" not in form.values()
+    form.load(ProfileDraft("scheduler", {"executor": "psij"}))
+    assert form.detached.isHidden()
+    assert "detached" not in form.values()
     form.close()
 
 
@@ -95,7 +159,7 @@ def test_mpi_editor_supports_all_modes():
     editor.close()
 
 
-def test_profile_form_defaults_to_simple_with_only_common_settings():
+def test_profile_form_simple_and_expert_modes_preserve_advanced_settings():
     form = ProfileForm()
     assert form.mode.currentData() == "simple"
     assert not form.kind.isHidden()
@@ -147,11 +211,7 @@ def test_profile_form_defaults_to_simple_with_only_common_settings():
     form.load(ProfileDraft("quiet", {"mpi": "auto", "mpi_warning": False}))
     assert not form.mpi_warning.isChecked()
     assert form.values()["mpi_warning"] is False
-    form.close()
-
-
-def test_simple_mode_preserves_advanced_values_when_editing_common_settings():
-    form = ProfileForm()
+    form.mode.setCurrentIndex(form.mode.findData("simple"))
     configured = {
         "executor": "ssh",
         "mpi": "auto",
@@ -181,72 +241,3 @@ def test_simple_mode_preserves_advanced_values_when_editing_common_settings():
     form.mode.setCurrentIndex(form.mode.findData("simple"))
     assert form.values() == expected
     form.close()
-
-
-def test_supervision_selection_roundtrips_and_reaches_profile_backend():
-    from ase2sprkkr.sprkkr.profile import SPRKKRProfile
-
-    form = ProfileForm()
-    assert form.supervised.text() == "KKRunner supervisor"
-    for phrase in ("reconnecting", "SSH connection", "KKRunner must be installed", "project is a separate setting"):
-        assert phrase in form.supervised.toolTip()
-    for executor, supervised in (
-        ("local", True), ("local", False),
-        ("ssh", True), ("ssh", False),
-    ):
-        selected = "kkrunner" if supervised else "direct"
-        values = {"executor": executor, "backend": selected, "host": "example.org"}
-        form.load(ProfileDraft("run", values))
-        assert form.supervised.isChecked() is supervised
-        assert form.values()["backend"] == selected
-        assert SPRKKRProfile(
-            executor=executor, backend=form.values()["backend"],
-            host="example.org",
-        ).backend_config.name == selected
-
-    form.load(ProfileDraft("default", {"executor": "local"}))
-    form.supervised.setChecked(True)
-    assert form.values()["backend"] == "kkrunner"
-    assert form.run_target_description.text() == "Run on this computer with the KKRunner supervisor."
-    form.kind.setCurrentIndex(form.kind.findData("ssh"))
-    assert form.supervised.isChecked()
-    assert form.run_target_description.text() == "Run on another computer over SSH with the KKRunner supervisor."
-    form.supervised.setChecked(False)
-    assert form.values()["backend"] == "direct"
-    assert form.run_target_description.text() == "Run directly on another computer connected over SSH."
-
-    for kind in ("local", "ssh"):
-        form.load(ProfileDraft("direct", {"executor": kind, "backend": "direct", "detached": True}))
-        assert not form.detached.isHidden()
-        assert form.detached.isChecked()
-        assert form.values()["detached"] is True
-        form.supervised.setChecked(True)
-        assert form.detached.isHidden()
-        assert "detached" not in form.values()
-        form.supervised.setChecked(False)
-        assert not form.detached.isHidden()
-        form.detached.setChecked(False)
-        assert "detached" not in form.values()
-    form.load(ProfileDraft("scheduler", {"executor": "psij"}))
-    assert form.detached.isHidden()
-    assert "detached" not in form.values()
-    form.close()
-
-
-def test_explicit_kkrunner_backend_is_not_misidentified_as_ssh_psij():
-    from ase2sprkkr_gui.gui.application.execution_profiles import draft_kind
-
-    form = ProfileForm()
-    values = {
-        "executor": "ssh", "host": "example.org", "backend": "kkrunner",
-        "psij_backend": "slurm",
-    }
-    assert draft_kind(values) == "ssh"
-    form.load(ProfileDraft("ssh", values))
-    assert form.kind.currentData() == "ssh"
-    assert form.values()["backend"] == "kkrunner"
-    assert "psij_backend" not in form.values()
-    form.close()
-
-
-

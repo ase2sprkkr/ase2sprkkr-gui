@@ -4,17 +4,14 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from ase import Atoms
 from ase2sprkkr import InputParameters
-from kkrunner.backends.contracts import SubmissionNotStarted
 
 from ase2sprkkr_gui.gui.application.execution_cancellation import RunCancellation
-from ase2sprkkr_gui.gui.application.result_loading import PotentialVersionChanged
 from ase2sprkkr_gui.gui.application.sprkkr_execution import SprkkrExecution
 from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
 from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceController
@@ -47,12 +44,19 @@ def test_native_input_references_original_bytes_without_generating_fe2_pot(tmp_p
     source, controller = _file_backed_workspace(tmp_path)
     parameters = InputParameters.create("DOS")
     parameters.CONTROL.DATASET = "Fe2"
-    request = replace(controller.create_calculation_request(), input_parameters=parameters)
+    expert = controller.create_calculation_request()
+    request = _one_off_task_request(controller, parameters,
+                                    expected_structure_generation=controller.structure_generation, parent=None)
+    assert request.source_versions == expert.source_versions
+    for override in ({"potential": "other.pot"}, {"restart_scf": True}):
+        with pytest.raises(ValueError, match="Reused potential files"):
+            replace(expert, **override)
+    assert request.input_parameters is parameters
+    assert parameters.CONTROL.POTFIL() == str(source)
+    assert controller.input_parameters.CONTROL.POTFIL() != str(source)
     execution = _execution(request)
+    assert execution._input_source("Fe2.pot") == {"potential": False, "atoms": request.atoms}
     content, mtime = source.read_bytes(), source.stat().st_mtime_ns
-    assert request.reusable_potential_version is not None
-    assert execution._input_source("Fe2.pot") == {"potential": str(source)}
-    assert execution.file_names() == ("Fe2_%T.inp", "Fe2.pot", "Fe2_%T.out")
 
     _written, input_name, potential_name, _output_name = execution.prepare_files()
     assert Path(potential_name) == source
@@ -61,66 +65,26 @@ def test_native_input_references_original_bytes_without_generating_fe2_pot(tmp_p
     assert source.read_bytes() == content
     assert source.stat().st_mtime_ns == mtime
     assert not (tmp_path / "Fe2.pot").exists()
-    explicit = _execution(replace(request, potential="other.pot"))
-    assert explicit._input_source("new.pot") == {
-        "potential": "other.pot", "potential_file": "new.pot"
-    }
+    controller.use_for_new_calculation()
+    _assert_no_file_reuse(controller)
 
 
-def test_guided_spleed_inherits_the_exact_potential_version(tmp_path):
-    source, controller = _file_backed_workspace(tmp_path)
-    request = _one_off_task_request(
-        controller,
-        InputParameters.create("SPLEED"),
-        expected_structure_generation=controller.structure_generation,
-        parent=None,
-    )
-    assert request is not None
-    assert request.reusable_potential_version == controller.reusable_potential_version()
-    assert _execution(request)._input_source("Fe2.pot") == {"potential": str(source)}
-
-
-@pytest.mark.parametrize("restart", [False, True])
-def test_edit_or_restart_invalidates_direct_file_reuse(tmp_path, restart):
-    _source, controller = _file_backed_workspace(tmp_path)
-    if restart:
-        controller.use_for_new_calculation()
-        assert controller.restarted
-    else:
-        def change_geometry(atoms):
-            atoms.positions[0, 0] += 0.2
-            return atoms
-        controller.apply_structure_edit(
-            change_geometry, expected_structure_generation=controller.structure_generation
-        )
-    assert controller.reusable_potential_version() is None
+def _assert_no_file_reuse(controller):
+    assert controller.restarted
     request = controller.create_calculation_request()
-    assert request.reusable_potential_version is None
-    if restart:
-        assert request.restart_scf
+    assert request.restart_scf
+    assert not request.source_versions
     assert _execution(request)._input_source("Fe2.pot") == {
         "atoms": request.atoms, "potential_file": "Fe2.pot"
     }
 
 
-def test_staged_manifest_must_match_original_potential_version(tmp_path):
-    source, controller = _file_backed_workspace(tmp_path)
-    request = controller.create_calculation_request()
-    version = request.reusable_potential_version
-    assert version is not None
-    execution = _execution(request)
-    good_manifest = SimpleNamespace(input_version=lambda path: version if path == source else None)
-    execution._validate_file_input(good_manifest)
-
-    missing_manifest = SimpleNamespace(input_version=lambda path: None)
-    with pytest.raises(SubmissionNotStarted, match="does not match"):
-        execution._validate_file_input(missing_manifest)
-
-    # Even a correctly staged manifest cannot authorize bytes changed afterwards.
-    source.write_bytes(b"replaced potential after staging\n")
-    with pytest.raises(PotentialVersionChanged, match="Source potential changed"):
-        execution._input_source("Fe2.pot")
-    with pytest.raises(SubmissionNotStarted, match="does not match"):
-        execution._validate_file_input(good_manifest)
-
+def test_geometry_edit_invalidates_direct_file_reuse(tmp_path):
+    _source, controller = _file_backed_workspace(tmp_path)
+    assert controller.create_calculation_request().source_versions
+    def change_geometry(atoms):
+        atoms.positions[0, 0] += 0.2
+        return atoms
+    controller.apply_structure_edit(change_geometry, expected_structure_generation=controller.structure_generation)
+    _assert_no_file_reuse(controller)
 

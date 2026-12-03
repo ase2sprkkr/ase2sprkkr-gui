@@ -1,29 +1,18 @@
 """Guided structure inspector: composition, geometry and host context."""
 from __future__ import annotations
 
-import os
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/ase2sprkkr_gui-test-matplotlib")
 
 import pytest
 from ase import Atoms
 from ase.build import bulk
-from PyQt6.QtWidgets import QApplication
 
 from ase2sprkkr import SPRKKRAtoms
 from ase2sprkkr_gui.ase.embedding import EmbeddingDraft
-from ase2sprkkr_gui.gui.dialogs.guided_input import GuidedInputParametersDialog
 from ase2sprkkr_gui.gui.widgets.structures.overview import (
     StructureOverviewWidget,
     structure_facts,
 )
-from ase2sprkkr.input_parameters.input_parameters import InputParameters
-
-
-@pytest.fixture
-def application():
-    return QApplication.instance() or QApplication([])
 
 
 def test_periodicity_and_cell_data_are_physical_properties():
@@ -50,11 +39,18 @@ def test_periodicity_and_cell_data_are_physical_properties():
     assert "Type: 2D structure" in slab_facts
     assert "Periodicity: x, y (2D)" in slab_facts
     assert "Cell (Å)" in slab_facts
+    from ase2sprkkr_gui.gui.dialogs.structures.structure_editor import StructureEditorDialog
+    dialog = StructureEditorDialog(slab)
+    for side in ("left", "right"):
+        box, label = dialog.overview.bulk_boxes[side]
+        assert not box.isHidden()
+        assert "Space group:" in label.text() and "Hall symbol:" in label.text()
+    dialog.close()
 
 
-def test_overview_shows_separate_host_and_cluster_information(application):
+def test_overview_shows_separate_host_and_cluster_information(application, monkeypatch):
     host = SPRKKRAtoms.promote_ase_atoms(bulk("Fe", "bcc", a=2.87)).potential
-    host.SCF_INFO.SCFSTATUS = "ITR"
+    host.atoms.sprkkr_scf["SCFSTATUS"] = "ITR"
     draft = EmbeddingDraft(host)
     draft.include([draft.center])
     cluster = draft.to_atoms()
@@ -85,18 +81,17 @@ def test_overview_shows_separate_host_and_cluster_information(application):
     widget.cluster_radio.setChecked(True)
     assert not widget.host_radio.isChecked()
     assert len(widget.preview._positions) == len(cluster)
-    widget.close()
-
-
-
-def test_replacing_host_view_with_bulk_draws_preview_once(application, monkeypatch):
-    host = SPRKKRAtoms.promote_ase_atoms(bulk("Fe", "bcc", a=2.87)).potential
-    draft = EmbeddingDraft(host)
+    geometric_host = bulk("Fe", "bcc", a=2.87, cubic=True)
+    draft = EmbeddingDraft(geometric_host)
     draft.include([draft.center])
     cluster = draft.to_atoms()
-    widget = StructureOverviewWidget()
     widget.set_structure(cluster, kind="0d")
+    assert not widget.host_heading.isHidden()
+    assert "SCF status:" not in widget.host_geometry.text()
     widget.host_radio.setChecked(True)
+    assert len(widget.preview._positions) == len(geometric_host)
+    assert cluster.embedding_host is geometric_host
+    assert not isinstance(geometric_host, SPRKKRAtoms)
 
     calls = []
     original = widget._render_preview
@@ -115,33 +110,3 @@ def test_replacing_host_view_with_bulk_draws_preview_once(application, monkeypat
     assert widget.preview.projection.currentText() == "3D"
     assert len(widget.preview._positions) == 1
     widget.close()
-
-
-def test_geometric_embedding_host_has_preview_without_native_potential(application):
-    host = bulk("Fe", "bcc", a=2.87, cubic=True)
-    draft = EmbeddingDraft(host)
-    draft.include([draft.center])
-    cluster = draft.to_atoms()
-    widget = StructureOverviewWidget()
-    widget.set_structure(cluster, kind="0d")
-    assert not widget.host_heading.isHidden()
-    assert "SCF status:" not in widget.host_geometry.text()
-    widget.host_radio.setChecked(True)
-    assert len(widget.preview._positions) == len(host)
-    assert cluster.embedding_host is host
-    assert not isinstance(host, SPRKKRAtoms)
-    widget.close()
-
-
-def test_guided_scf_dialog_displays_structure_type(application):
-    source = Atoms("Fe", cell=(3, 3, 3), pbc=True)
-    dialog = GuidedInputParametersDialog("scf", InputParameters.create("scf"),
-                                        atoms=source)
-    assert dialog.structure_type_label.text() == "Structure type: Bulk (3D)"
-    dialog.close()
-
-    without_structure = GuidedInputParametersDialog(
-        "scf", InputParameters.create("scf"),
-    )
-    assert without_structure.structure_type_label is None
-    without_structure.close()

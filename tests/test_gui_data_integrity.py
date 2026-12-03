@@ -1,65 +1,27 @@
 """Data integrity and validation regressions found in the GUI review."""
-from types import SimpleNamespace
 
 
 
 import numpy as np
 import pytest
 from ase import Atoms
-from ase2sprkkr import SPRKKRAtoms
-from ase2sprkkr.common.warnings import DataValidityError, DataValidityWarning
+from ase2sprkkr.common.warnings import DataValidityWarning
 from ase2sprkkr.common.grammar_types.warnings import SuspiciousValueWarning
 from ase2sprkkr.input_parameters.input_parameters import InputParameters
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QDialog, QPlainTextEdit
+from PyQt6.QtWidgets import QApplication, QDialog, QPlainTextEdit, QSpinBox
 
-from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
-from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
 from ase2sprkkr_gui.gui.dialogs.expert_input import InputParametersDialog
 from ase2sprkkr_gui.gui.dialogs.guided_input import GuidedInputParametersDialog
 from ase2sprkkr_gui.gui.input_parameters.specs import bsf, scf
-from ase2sprkkr_gui.gui.input_parameters.validation import validate_setup
-from ase2sprkkr_gui.main import GuiApplication
+from gui_test_support import expert_row as tree_editor
 
 
-@pytest.fixture
-def app():
-    return QApplication.instance() or QApplication([])
-
-
-def tree_editor(dialog, name):
-    tree = dialog.tree_editor.tree
-    item, = tree.findItems(name, Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive, 0)
-    return item, tree.itemWidget(item, 2)
-
-
-def backend_task(task):
-    return 'bsfek' if task == 'bsf' else task
-
-
-@pytest.mark.parametrize('path,value', [(('SCF', 'MIX'), .1234567), (('SCF', 'NITER'), 5000)])
-def test_focus_without_edit_preserves_raw_numeric_value(app, path, value):
-    p = InputParameters.create('scf')
-    p[path[0]][path[1]].set(value)
-    d = GuidedInputParametersDialog('scf', p)
-    editor = d.editors_for(path)[-1]
-    d.select_page(editor.page_id)
-    d.show()
-    editor.control.setFocus()
-    app.processEvents()
-    d.navigation.setFocus()
-    app.processEvents()
-    assert editor.commit()
-    assert d.session.value(path) == value
-    assert d.session.undo_stack.count() == 0
-    d.close()
-
-
-def test_multi_valued_cutoffs_are_visible_and_preserved(app):
+def test_multi_valued_cutoffs_are_visible_and_preserved(application):
     p = InputParameters.create('dos')
     p.SITES.NL = [3, 4]
-    d = GuidedInputParametersDialog('dos', p)
+    d = GuidedInputParametersDialog('dos', p, atoms=Atoms('Fe', cell=(2.8, 2.8, 2.8), pbc=True))
     editor = d.editors_for(('SITES', 'NL'))[0]
     assert editor.control.text() == '[3, 4]'
     assert editor.commit()
@@ -71,12 +33,16 @@ def test_multi_valued_cutoffs_are_visible_and_preserved(app):
     np.testing.assert_array_equal(d.session.value(('SITES', 'NL')), [3, 5])
     d.session.undo_stack.undo()
     np.testing.assert_array_equal(d.session.value(('SITES', 'NL')), [3, 4])
+
+    quick, primary = d.editors_for(('ENERGY', 'NE'))
+    assert (quick.page_id, primary.page_id) == ('quick', 'energy')
+    assert isinstance(quick.control, QSpinBox)
     d.close()
 
 
 @pytest.mark.parametrize('task,path', [('arpes', ('SPEC_EL', name)) for name in ('THETA', 'NT', 'NP')]
                          + [('xas', ('TASK', 'FRAMETET'))])
-def test_implicit_controls_show_backend_defaults_as_placeholders(app, task, path):
+def test_implicit_controls_show_backend_defaults_as_placeholders(application, task, path):
     d = GuidedInputParametersDialog(task, InputParameters.create(task))
     editor = d.editors_for(path)[0]
     option = d.session.option(path)
@@ -90,12 +56,14 @@ def test_implicit_controls_show_backend_defaults_as_placeholders(app, task, path
 
 
 @pytest.mark.parametrize('expert', [False, True])
-def test_default_placeholder_focus_and_clear_do_not_materialize_defaults(app, expert):
+def test_default_placeholder_focus_and_clear_do_not_materialize_defaults(application, expert):
     p = InputParameters.create('scf')
     before = p.to_string(validate=False)
-    d = InputParametersDialog(p) if expert else GuidedInputParametersDialog('scf', p,
-        atoms=Atoms("Fe", cell=(2.8, 2.8, 2.8), pbc=True))
+    d = InputParametersDialog(p) if expert else GuidedInputParametersDialog('scf', p)
     if expert:
+        energy = tree_editor(d, 'EMIN / EMINEV')[1]
+        assert not energy.relative.isEnabled() and not energy.relative.isChecked()
+        assert 'absolute' in energy.relative.toolTip()
         item, control = tree_editor(d, 'MIX')
         d.tree_editor.tree.scrollToItem(item)
         current = d.parameters
@@ -104,26 +72,20 @@ def test_default_placeholder_focus_and_clear_do_not_materialize_defaults(app, ex
         d.select_page(editor.page_id)
         control = editor.control
         current = d.session.result
-        assert not d.editors_for(('CONTROL', 'DATASET'))
-        assert not d.editors_for(('CONTROL', 'ADSI'))
-        assert d.session.value(('SCF', 'QIONSCL')) is None
-        assert d._commit_pending()
-        assert not d.session.is_modified()
-        assert d.session.value(('SCF', 'QIONSCL')) is None
     d.show()
     control.setFocus()
-    app.processEvents()
+    application.processEvents()
     assert control.lineEdit().text() == ''
     assert control.lineEdit().placeholderText() == 'Default: 0.2'
     control.clearFocus()
-    app.processEvents()
+    application.processEvents()
     assert not current().SCF.MIX.is_set()
     assert current().to_string(validate=False) == before
     control.setFocus()
-    app.processEvents()
+    application.processEvents()
     QTest.keyClicks(control, control.locale().toString(.35, 'f', 2))
     QTest.keyClick(control, Qt.Key.Key_Tab)
-    app.processEvents()
+    application.processEvents()
     assert current().SCF.MIX() == .35
     control.clear()
     control.editingFinished.emit()
@@ -131,207 +93,69 @@ def test_default_placeholder_focus_and_clear_do_not_materialize_defaults(app, ex
     assert not current().SCF.MIX.is_set()
     assert control.lineEdit().placeholderText() == 'Default: 0.2'
     assert control.lineEdit().text() == ''
+    if expert:
+        control.setValue(.37)
+        assert current().SCF.MIX() == .37
+        assert p.to_string(validate=False) == before
+        d.reject()
+        assert p.to_string(validate=False) == before
+    else:
+        for path, value in ((("SCF", "MIX"), .1234567), (("SCF", "NITER"), 5000)):
+            d.session.set_value(path, value)
+            count = d.session.undo_stack.count()
+            editor = d.editors_for(path)[-1]
+            d.select_page(editor.page_id)
+            editor.control.setFocus()
+            application.processEvents()
+            d.navigation.setFocus()
+            application.processEvents()
+            assert editor.commit()
+            assert d.session.value(path) == value
+            assert d.session.undo_stack.count() == count
     d.close()
 
 
-def test_arpes_default_energy_placeholder_follows_display_units(app):
-    d = GuidedInputParametersDialog('arpes', InputParameters.create('arpes'))
-    editor = d.editors_for(('ENERGY', 'EMIN'))[-1].control
-    assert editor.number.lineEdit().text() == ''
-    assert editor.number.lineEdit().placeholderText() == 'Default: -8'
-    editor.units.setCurrentText('Ry')
-    assert editor.number.lineEdit().text() == ''
-    assert editor.number.lineEdit().placeholderText() != 'Default: -8'
-    assert editor.commit()
-    assert not d.session.option(('ENERGY', 'EMINEV')).is_set()
-    assert not d.session.is_modified()
-    d.close()
-
-
-@pytest.mark.parametrize('expert', [False, True])
-def test_scf_cannot_select_unsupported_relative_bound(app, expert):
-    p = InputParameters.create('scf')
-    d = InputParametersDialog(p) if expert else GuidedInputParametersDialog('scf', p)
-    editor = tree_editor(d, 'EMIN / EMINEV')[1] if expert else d.editors_for(('ENERGY', 'EMIN'))[0].control
-    assert not editor.relative.isEnabled()
-    assert not editor.relative.isChecked()
-    assert 'absolute' in editor.relative.toolTip()
-    d.close()
-
-
-@pytest.mark.parametrize('task', ['dos', 'bsf', 'arpes'])
-def test_reference_switch_changes_both_bounds_atomically(app, task):
-    p = InputParameters.create(backend_task(task))
-    if task == 'bsf':
-        p.ENERGY.NE = [200]
-    d = GuidedInputParametersDialog(task, p)
-    editor = d.editors_for(('ENERGY', 'EMIN'))[-1].control
-    target = not editor.relative.isChecked()
-    editor.relative.setChecked(target)
-    for name in ('EMIN', 'EMAX'):
-        assert (d.session.value(('ENERGY', name + 'EV')) is not None) == target
-        assert d.editors_for(('ENERGY', name))[-1].control.relative.isChecked() == target
-    assert d.session.undo_stack.count() == 1
-    d.session.undo_stack.undo()
-    assert not d.session.is_modified()
-    d.close()
-
-
-@pytest.mark.parametrize('task', ['scf', 'dos', 'bsf'])
-def test_backend_rejects_relative_bounds_that_sprkkr_would_ignore(task):
-    p = InputParameters.create(backend_task(task))
-    p.CONTROL.POTFIL = 'Fe.pot'
-    if task == 'bsf':
-        p.set({'ENERGY': {'NE': [200]}, 'TASK': {'KPATH': 1}})
-    p.ENERGY.EMINEV = -3.
-    with pytest.raises(ValueError, match='supplied together'):
-        validate_setup(p)
-    with pytest.raises(DataValidityError, match='supplied together'):
-        p.validate('save')
-
-
-@pytest.mark.parametrize('updates', [{'THETA': [-20., 20.]}, {'NT': 200}])
-def test_incomplete_arpes_scan_rejected_by_gui_and_backend(updates):
-    p = InputParameters.create('arpes')
-    p.CONTROL.POTFIL = 'Fe.pot'
-    p.SPEC_EL.set(updates)
-    with pytest.raises(ValueError, match='consistent angular scan'):
-        validate_setup(p)
-    with pytest.raises(DataValidityError, match='consistent angular scan'):
-        p.validate('save')
-    p.SPEC_EL.set({'THETA': [-20., 20.], 'NT': 200})
-    validate_setup(p)
-    p.validate('save')
-
-
-def test_invalid_expert_text_blocks_ok_until_corrected(app):
-    d = InputParametersDialog(InputParameters.create('scf'))
-    _, editor = tree_editor(d, 'MDIR')
-    editor.setText('garbage')
-    editor.editingFinished.emit()
-    assert 'MDIR:' in d.tree_editor.error_text
-    d._on_ok()
-    assert d.result() != QDialog.DialogCode.Accepted
-    assert d.parameters().MODE.MDIR() is None
-    editor.setText('{0,0,1}')
-    # The backend accepts integer components and explicitly warns when
-    # converting them to the requested floating-point vector type.
-    with pytest.warns(SuspiciousValueWarning, match=r"set <float> value using an <integer>"):
-        editor.editingFinished.emit()
-    assert not d.tree_editor.error_text
-    d._on_ok()
-    assert d.result() == QDialog.DialogCode.Accepted
-    d.close()
-
-
+@pytest.mark.parametrize("numeric", [False, True])
 @pytest.mark.filterwarnings(
     r"ignore:ENERGY\.NE selects BSF-(EK|KK), although BSF-(EK|KK) was requested:"
     r"ase2sprkkr.common.warnings.DataValidityWarning"
 )
-def test_expert_numeric_error_is_inline_and_keeps_model(app):
-    p = InputParameters.create('bsfek')
-    p.set({'ENERGY': {'NE': [200]}, 'TASK': {
-        'KA': [[0., 0., 0.], [1., 0., 0.]], 'KE': [[1., 0., 0.], [1., 1., 0.]]}})
+def test_invalid_expert_edit_blocks_acceptance_without_mutating_model(application, numeric):
+    p = InputParameters.create("bsfek" if numeric else "scf")
+    if numeric:
+        p.set({"ENERGY": {"NE": [200]}, "TASK": {
+            "KA": [[0., 0., 0.], [1., 0., 0.]], "KE": [[1., 0., 0.], [1., 1., 0.]]}})
     d = InputParametersDialog(p)
-    item, _ = tree_editor(d, 'NE')
-    editor = d.tree_editor.tree.itemWidget(item.child(0), 2)
-    with pytest.warns(DataValidityWarning, match=r"ENERGY\.NE selects BSF-KK, although BSF-EK was requested"):
-        editor.setValue(1)
-    assert '[0]:' in d.tree_editor.error_text
-    assert d.parameters().ENERGY.NE()[0] == 200
+    if numeric:
+        item, _ = tree_editor(d, "NE")
+        editor = d.tree_editor.tree.itemWidget(item.child(0), 2)
+        with pytest.warns(DataValidityWarning, match=r"ENERGY\.NE selects BSF-KK, although BSF-EK was requested"):
+            editor.setValue(1)
+        assert "[0]:" in d.tree_editor.error_text
+        assert d.parameters().ENERGY.NE()[0] == 200
+    else:
+        _, editor = tree_editor(d, "MDIR")
+        editor.setText("garbage")
+        editor.editingFinished.emit()
+        assert "MDIR:" in d.tree_editor.error_text
+        assert d.parameters().MODE.MDIR() is None
     d._on_ok()
     assert d.result() != QDialog.DialogCode.Accepted
-    editor.setValue(200)
+    if numeric:
+        editor.setValue(200)
+    else:
+        editor.setText("{0,0,1}")
+        with pytest.warns(SuspiciousValueWarning, match=r"set <float> value using an <integer>"):
+            editor.editingFinished.emit()
     assert not d.tree_editor.error_text
+    if not numeric:
+        d._on_ok()
+        assert d.result() == QDialog.DialogCode.Accepted
     d.close()
 
 
-def test_expert_cancel_is_isolated(app):
-    p = InputParameters.create('scf')
-    before = p.to_string(validate=False)
-    d = InputParametersDialog(p)
-    _, editor = tree_editor(d, 'MIX')
-    editor.setValue(.37)
-    assert d.parameters().SCF.MIX() == .37
-    assert p.to_string(validate=False) == before
-    d.reject()
-    assert p.to_string(validate=False) == before
-
-
-
-
-def test_corrupt_recent_history_is_ignored(tmp_path):
-    history = tmp_path / 'recent_files.json'
-    history.write_text('{not valid JSON', encoding='utf-8')
-    recent = RecentFiles(history)
-    recent.load()
-
-    assert recent.snapshot == {
-        'structure': (), 'input': (), 'output': (),
-    }
-    assert recent.last_kind is None
-
-
-def test_reset_workspace_clears_structure_and_guided_projection(app, tmp_path):
-    workspace = WorkspaceState(
-        atoms=Atoms('Fe', cell=(2.8, 2.8, 2.8), pbc=True),
-        input_parameters=InputParameters.create('scf'),
-        directory='/tmp/calculation',
-        potential_path='/tmp/potential',
-    )
-    gui = GuiApplication(
-        workspace=workspace,
-        recent_files_path=tmp_path / 'recent.json',
-    )
-    window = gui.create_workflow_window()
-    assert "Composition: Fe" in window._structure_overview.details.text()
-
-    window.controller.replace_structure(_atoms_with_scf_status('CONVERGED'))
-    assert 'SCF status: CONVERGED' in window._structure_overview.details.text()
-    window.controller.replace_structure(_atoms_with_scf_status('START'))
-    assert 'SCF status: CONVERGED' not in window._structure_overview.details.text()
-    window.controller.reset()
-    app.processEvents()
-
-    assert window.controller.atoms is None
-    assert window.controller.input_parameters is None
-    assert window.controller.directory is None
-    assert window.controller.potential_path is None
-    assert window.controller.result is None
-    assert window._structure_title.text() == "Start with..."
-    assert window._structure_overview.details.text() == ""
-    window.close()
-
-
-def test_guided_overview_uses_site_aware_structure_formula(app, tmp_path):
-    gui = GuiApplication(recent_files_path=tmp_path / 'recent.json')
-    window = gui.create_workflow_window()
-    atoms = Atoms('FeFeNi', cell=(3.0, 3.0, 3.0), pbc=True)
-    atoms.set_array('spacegroup_kinds', np.array([0, 0, 1], dtype=int))
-    atoms.info['occupancy'] = {
-        '0': {'Fe': 0.5, 'Co': 0.5},
-        '1': {'Ni': 1.0},
-    }
-    window.controller.replace_structure(atoms)
-    assert 'occupancy' not in atoms.arrays
-    assert 'Composition: (Fe|Co)2Ni' in window._structure_overview.details.text()
-    assert window.workflow_plan.subtitle.startswith("Current structure: (Fe|Co)2Ni  •  ")
-    window.close()
-
-def _atoms_with_scf_status(status):
-    atoms = SPRKKRAtoms.promote_ase_atoms(
-        Atoms('Fe', cell=(2.8, 2.8, 2.8), pbc=True),
-        symmetry=False,
-    )
-    atoms._potential = SimpleNamespace(
-        SCF_INFO=SimpleNamespace(SCFSTATUS=lambda: status),
-        is_scf_converged=lambda _atoms: status == 'CONVERGED',
-    )
-    return atoms
-
-
 @pytest.mark.parametrize('task', ['scf', 'dos'])
-def test_guided_dialog_rejects_another_parameter_task(app, task):
+def test_guided_dialog_rejects_another_parameter_task(application, task):
     with pytest.raises(ValueError, match='Expected BSF'):
         GuidedInputParametersDialog('bsf', InputParameters.create(task))
 

@@ -26,7 +26,8 @@ def value_editor(session, placement, *, atoms=None):
     return create_editor(binding, placement, atoms=atoms)
 
 
-def test_generic_atom_choices_apply_to_guided_and_expert_keywords(application, monkeypatch):
+@pytest.mark.parametrize("option_hook", [False, True])
+def test_generic_atom_choices_apply_to_guided_and_expert_keywords(application, monkeypatch, option_hook):
     parameters = InputParameters.create("scf")
     parameters.SCF.VXC.set("PBE")
     atoms = bulk("Fe", "bcc", a=2.8)
@@ -36,16 +37,21 @@ def test_generic_atom_choices_apply_to_guided_and_expert_keywords(application, m
         calls.append(structure)
         return {"PBE": "Structure-dependent choice"}
 
-    monkeypatch.setattr(parameters.SCF.VXC._definition, "choices_for_atoms", provider, raising=False)
+    if not option_hook:
+        monkeypatch.setattr(parameters.SCF.VXC._definition, "choices_for_atoms", provider, raising=False)
     session = InputParametersSession(parameters)
+    if option_hook:
+        monkeypatch.setattr(session.option(("SCF", "VXC")), "choices_for_atoms", provider, raising=False)
     editor = ParameterEditor(session, field("SCF", "VXC", "XC", "keyword"), "physical", atoms=atoms)
-    generic = value_editor(session, field("SCF", "VXC", "XC", "keyword"), atoms=atoms)
-    for combo in (editor.control, generic):
+    generic = None if option_hook else value_editor(session, field("SCF", "VXC", "XC", "keyword"), atoms=atoms)
+    assert isinstance(editor.control, QComboBox)
+    for combo in (editor.control,) if generic is None else (editor.control, generic):
         assert choices(combo) == {"PBE"}
         assert combo.itemText(combo.findData("PBE")) == "PBE: Structure-dependent choice"
-    assert len(calls) == 2 and all(item is atoms for item in calls)
+    assert calls == [atoms] * (1 if option_hook else 2)
     editor.close()
-    generic.close()
+    if generic is not None:
+        generic.close()
 
 
 @pytest.mark.parametrize("expert", [False, True])
@@ -62,8 +68,14 @@ def test_optional_keyword_can_be_unset_and_undone(application, expert):
     assert not session.option(("TAU", "KKRMODE")).is_set()
     assert combo.currentData() is None
     session.undo_stack.undo()
+    assert session.value(("TAU", "KKRMODE")) == "TB"
+    if expert:
+        editor.refresh()  # Standalone value editor has no owning Expert tree.
     assert combo.currentData() == "TB"
     session.undo_stack.redo()
+    assert session.value(("TAU", "KKRMODE")) is None
+    if expert:
+        editor.refresh()
     assert combo.currentData() is None
     editor.close()
 
@@ -176,11 +188,18 @@ def test_empty_atom_choices_do_not_fall_back_to_static_choices(application, monk
 def test_real_kpath_atom_choices(application, symbol, lattice, expected):
     atoms = bulk(symbol, lattice, a=3.)
     parameters = InputParameters.create("bsfek")
-    parameters.set({"ENERGY": {"NE": [200]}, "TASK": {"KPATH": 1}})
+    parameters.set({"ENERGY": {"NE": [200]}, "TASK": {"KPATH": 10 if lattice == "sc" else 1}})
     dialog = GuidedInputParametersDialog("bsf", parameters, atoms=atoms)
     for editor in dialog.editors_for(("TASK", "KPATH")):
         control = editor.control
-        assert choices(control.path_combo) == expected
+        if lattice == 'sc':
+            combo = control.path_combo
+            assert combo.currentData() == '10'
+            assert not combo.model().item(combo.currentIndex()).isEnabled()
+            assert 'unavailable' in combo.currentText()
+            assert not dialog.session.is_modified()
+        assert {control.path_combo.itemData(i) for i in range(control.path_combo.count())
+                if control.path_combo.model().item(i).isEnabled()} == expected
         assert control.path_combo.itemText(control.path_combo.findData(None)) == "Custom path"
         assert "Γ" in control.path_combo.itemText(control.path_combo.findData("1"))
         assert control.path_combo.itemText(control.path_combo.findData("1")).startswith("1: ")
@@ -210,34 +229,18 @@ def test_unsupported_lattice_switches_to_custom_path(application):
     dialog = GuidedInputParametersDialog("bsf", InputParameters.create("bsfek"), atoms=atoms)
     mode = dialog.editors_for(("ENERGY", "NE"))[0]
     mode.control.mode_combo.setCurrentIndex(mode.control.mode_combo.findData("EK"))
-    assert not mode._error
+    assert not mode.error
     assert dialog.session.value(("TASK", "KPATH")) is None
     path = dialog.editors_for(("TASK", "KPATH"))[0]
     assert choices(path.control.path_combo) == {None}
     assert path.control.path_edit.isEnabled()
-    # No predefined path exists for this lattice. The user must enter custom
-    # path geometry before the setup is complete.
-    assert not dialog._commit_pending()
+    # Committing editor drafts does not invent a custom path. Calculation
+    # remains unavailable until the required geometry is provided.
+    assert dialog._commit_pending()
+    assert dialog.session.value(("TASK", "KA")) is None
+    assert dialog.session.value(("TASK", "KE")) is None
+    assert not dialog.calculate_button.isEnabled()
     dialog.close()
-
-
-def test_keyword_option_hook_works_without_explicit_keyword_placement(application, monkeypatch):
-    session = InputParametersSession(InputParameters.create("scf"))
-    session.set_value(("SCF", "VXC"), "PBE")
-    atoms = bulk("Fe", "bcc", a=2.8)
-    option = session.option(("SCF", "VXC"))
-    seen = []
-
-    def provider(structure):
-        seen.append(structure)
-        return {"PBE": "Option-level choice"}
-
-    monkeypatch.setattr(option, "choices_for_atoms", provider, raising=False)
-    editor = ParameterEditor(session, field("SCF", "VXC", "XC", "keyword"), "physical", atoms=atoms)
-    assert isinstance(editor.control, QComboBox)
-    assert choices(editor.control) == {"PBE"}
-    assert len(seen) == 1 and seen[0] is atoms
-    editor.close()
 
 
 def test_expert_dialog_passes_structure_to_keyword_editor(application):
@@ -258,13 +261,3 @@ def test_expert_dialog_passes_structure_to_keyword_editor(application):
     dialog.close()
 
 
-def test_unavailable_imported_path_is_preserved_but_not_offered(application):
-    parameters = InputParameters.create("bsfek")
-    parameters.set({"ENERGY": {"NE": [200]}, "TASK": {"KPATH": 10}})
-    dialog = GuidedInputParametersDialog("bsf", parameters, atoms=bulk("Fe", "sc", a=2.8))
-    combo = dialog.editors_for(("TASK", "KPATH"))[0].control.path_combo
-    assert combo.currentData() == "10"
-    assert not combo.model().item(combo.currentIndex()).isEnabled()
-    assert "unavailable" in combo.currentText()
-    assert not dialog.session.is_modified()
-    dialog.close()
