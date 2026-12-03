@@ -8,6 +8,7 @@ from ase2sprkkr_gui.gui.application.recent_files import RecentFiles
 from ase2sprkkr_gui.gui.dialogs.structures import source as source_module
 from ase2sprkkr_gui.gui.flows.structure_candidates import StructureCandidate
 from ase2sprkkr_gui.gui.widgets.recent_launcher import populate_recent_menu
+from ase2sprkkr_gui.gui.recent_presentation import recent_path_label
 
 
 def _app():
@@ -27,9 +28,15 @@ def test_populate_recent_menu_uses_shared_path_labels_and_tooltips(tmp_path, mon
     history = RecentFiles(tmp_path / "recent.json")
     history.remember("structure", outside)
     history.remember("structure", inside)
+    assert recent_path_label(inside, work) == str(Path("results") / "Fe.cif")
+    assert recent_path_label(outside, work) == str(outside.resolve())
     monkeypatch.chdir(work)
     opened = []
     menu = QMenu()
+    populate_recent_menu(menu, history.read_snapshot(), "input", opened.append)
+    empty, = menu.actions()
+    assert empty.text() == "(No recent files)"
+    assert not empty.isEnabled()
 
     populate_recent_menu(menu, history.read_snapshot(), "structure", opened.append)
 
@@ -44,19 +51,6 @@ def test_populate_recent_menu_uses_shared_path_labels_and_tooltips(tmp_path, mon
     ]
     actions[1].trigger()
     assert opened == [str(outside.resolve())]
-
-
-def test_populate_recent_menu_has_disabled_empty_action(tmp_path):
-    _app()
-    history = RecentFiles(tmp_path / "recent.json")
-    menu = QMenu()
-
-    populate_recent_menu(menu, history.read_snapshot(), "input", lambda _path: None)
-
-    actions = menu.actions()
-    assert len(actions) == 1
-    assert actions[0].text() == "(No recent files)"
-    assert not actions[0].isEnabled()
 
 
 def test_structure_source_recent_success_moves_path_to_front(tmp_path, monkeypatch):
