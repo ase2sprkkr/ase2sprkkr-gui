@@ -97,3 +97,70 @@ def test_preset_labels_distinguish_owners_and_scopes():
         (("input_parameters:arpes.mesh", "task:arpes.mesh"), ("mesh (input parameters)", "mesh (task)")),
     ):
         assert preset_flows.preset_labels(names) == dict(zip(names, labels))
+
+
+def test_manage_presets_without_structure(tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+    from ase2sprkkr.input_parameters import presets
+    from ase2sprkkr_gui.gui.dialogs.presets_settings import PresetsSettingsPage
+
+    monkeypatch.setattr(presets, "user_preferences_directory", lambda: tmp_path)
+    store = presets.PresetStore()
+    names = iter(("first", "first", "copy"))
+    monkeypatch.setattr(QInputDialog, "getItem",
+                        lambda *_args, **_kwargs: ("task:dos", True))
+    monkeypatch.setattr(QInputDialog, "getText",
+                        lambda *_args, **_kwargs: (next(names), True))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *_args: pytest.fail(str(_args[-1])))
+    monkeypatch.setattr(QMessageBox, "warning",
+                        lambda *_args: warnings.append(_args[-1]))
+
+    def edit(dialog):
+        assert dialog.calculate_button.text() == "Save preset"
+        if "task:dos.first" not in store.list():
+            dialog._open_expert_settings()
+            dialog.session.set_value(("CONTROL", "DATASET"), "template")
+        else:
+            assert int(dialog.parameters().ENERGY.NE()[0]) == 471
+            assert dialog.parameters().CONTROL.DATASET() == "template"
+            dialog.session.set_value(("ENERGY", "NE"), 472)
+            dialog.calculate_button.click()
+            assert dialog.result() != QDialog.DialogCode.Accepted
+            assert store.list() == ("input_parameters:scf.other", "task:dos.first")
+        dialog.calculate_button.click()
+        return dialog.result()
+
+    def expert(dialog):
+        dialog.session.set_value(("ENERGY", "NE"), 471)
+        dialog.ok_btn.click()
+        return dialog.result()
+
+    monkeypatch.setattr(InputParametersDialog, "exec", expert)
+    monkeypatch.setattr(GuidedInputParametersDialog, "exec", edit)
+    InputParameters.for_task("SCF").save_preset("other", store=store)
+    page = PresetsSettingsPage()
+    assert page.scopes.count() == 1
+    page.new_scope_button.click()
+    assert page.scopes.count() == 2
+    assert page.presets.count() == 1
+    assert store.list() == ("input_parameters:scf.other", "task:dos.first")
+    page.copy_button.click()
+    assert len(warnings) == 1
+    assert store.list() == ("input_parameters:scf.other", "task:dos.copy", "task:dos.first")
+    assert page.presets.count() == 2
+    for identifier, ne in (("task:dos.first", 471), ("task:dos.copy", 472)):
+        parameters = InputParameters.for_task("DOS")
+        parameters.load_preset(identifier, load_structural_info=True, store=store)
+        assert int(parameters.ENERGY.NE()[0]) == ne
+        assert parameters.CONTROL.DATASET() == "template"
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.No)
+    page.remove_button.click()
+    assert len(store.list()) == 3
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.StandardButton.Yes)
+    page.remove_button.click()
+    assert store.list() == ("input_parameters:scf.other", "task:dos.first")
+    page.remove_button.click()
+    assert page.scopes.count() == 1
+    assert page.presets.item(0).text() == "other"
+    page.close()
