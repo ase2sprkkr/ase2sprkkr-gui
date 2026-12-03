@@ -18,33 +18,6 @@ from ase2sprkkr_gui.gui.misc.icons import task_icon
 from ase2sprkkr_gui.gui.widgets.settings.preferred_tasks import PreferredTasksPage
 
 
-def test_settings_do_not_persist_default_preferred_tasks(tmp_path):
-    path = tmp_path / "settings.json"
-    settings = ApplicationSettings(path)
-    expected = prefs.default_preferred_task_names()
-    assert "SCF" not in expected
-    assert settings.effective_preferred_tasks() == expected
-    assert settings.save()
-    stored = json.loads(path.read_text())
-    assert "preferred_tasks" not in stored
-    assert "preferred_supported_tasks" not in stored
-
-    settings.preferred_tasks = ("DOS", "SCF")
-    settings.preferred_supported_snapshot = expected
-    assert settings.save()
-    stored = json.loads(path.read_text())
-    assert stored["preferred_tasks"] == ["DOS"]
-    assert stored["preferred_supported_tasks"] == list(expected)
-
-    loaded = ApplicationSettings(path)
-    loaded.load()
-    assert loaded.effective_preferred_tasks() == ("DOS",)
-    loaded.preferred_tasks = None
-    loaded.preferred_supported_snapshot = None
-    assert loaded.save()
-    assert "preferred_tasks" not in json.loads(path.read_text())
-
-
 def test_scf_is_not_an_optional_preference(
     monkeypatch,
 ):
@@ -60,6 +33,9 @@ def test_scf_is_not_an_optional_preference(
     ) == ("DOS", "ARPES")
 
 
+_NINE_TASKS = tuple(f"T{i:02d}" for i in range(9))
+
+
 @pytest.mark.parametrize(
     ("preferred", "supported", "ordinary", "experimental", "expected"),
     (
@@ -67,6 +43,8 @@ def test_scf_is_not_an_optional_preference(
         ((), ("B", "A"), ("B", "A", "C"), ("A", "B", "C"), ("A", "B")),
         ((), (), ("C", "A"), ("A", "B", "C"), ("A", "C")),
         ((), (), (), ("Z", "A"), ("A", "Z")),
+        ((), _NINE_TASKS, _NINE_TASKS, _NINE_TASKS, ()),
+        (_NINE_TASKS, _NINE_TASKS, _NINE_TASKS, _NINE_TASKS, _NINE_TASKS),
     ),
 )
 def test_task_fallback_priority(
@@ -82,18 +60,6 @@ def test_task_fallback_priority(
     monkeypatch.setattr(prefs, "applicable_task_names", lambda _kind: experimental)
     # Preferred action order must never be alphabetized. Fallbacks must.
     assert prefs.displayed_tasks("3d", preferred) == expected
-
-
-def test_fallback_above_eight_suppresses_tasks_but_not_custom_action(monkeypatch):
-    names = tuple(f"T{i:02d}" for i in range(9))
-    monkeypatch.setattr(
-        prefs.InputParameters, "task_registry",
-        {name: SimpleNamespace(experimental=False) for name in names},
-    )
-    monkeypatch.setattr(prefs, "supported_task_names", lambda: names)
-    monkeypatch.setattr(prefs, "applicable_task_names", lambda _kind: names)
-    assert prefs.displayed_tasks("3d", ()) == ()
-    assert prefs.displayed_tasks("3d", names) == names
 
 
 def test_task_ordering_prioritizes_possible_preferred_supported_and_nonexperimental():
@@ -113,12 +79,20 @@ def test_task_ordering_prioritizes_possible_preferred_supported_and_nonexperimen
 def test_preferred_editor_omits_scf_and_restore_removes_saved_override(tmp_path):
     path = tmp_path / "settings.json"
     settings = ApplicationSettings(path)
-    settings.preferred_tasks = ("DOS",)
-    settings.preferred_supported_snapshot = prefs.default_preferred_task_names()
-    assert settings.save()
-
-    page = PreferredTasksPage(settings)
     defaults = prefs.default_preferred_task_names()
+    assert "SCF" not in defaults and settings.effective_preferred_tasks() == defaults
+    assert settings.save()
+    assert not {"preferred_tasks", "preferred_supported_tasks"}.intersection(json.loads(path.read_text()))
+    settings.preferred_tasks = ("DOS", "SCF")
+    settings.preferred_supported_snapshot = defaults
+    assert settings.save()
+    stored = json.loads(path.read_text())
+    assert stored["preferred_tasks"] == ["DOS"]
+    assert stored["preferred_supported_tasks"] == list(defaults)
+    settings = ApplicationSettings(path)
+    settings.load()
+    assert settings.effective_preferred_tasks() == ("DOS",)
+    page = PreferredTasksPage(settings)
     assert page.selection() == ("DOS",)
     assert "SCF" not in page.selection()
     assert "SCF" not in {
@@ -149,33 +123,6 @@ def test_preferred_editor_omits_scf_and_restore_removes_saved_override(tmp_path)
     page.close()
 
 
-def test_named_task_icons_are_optional_and_reject_path_traversal(
-    tmp_path, monkeypatch,
-):
-    assets = tmp_path / "assets"
-    directory = assets / "task-icons"
-    directory.mkdir(parents=True)
-    (directory / "scf.svg").write_text(
-        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">'
-        '<circle cx="12" cy="12" r="9"/></svg>',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(resources, "_ASSETS", assets)
-    assert not task_icon("SCF").isNull()
-    assert task_icon("DOES_NOT_EXIST").isNull()
-    assert resources.task_icon_path("../../anything") is None
-    (directory / "scf.svg").rename(directory / "SCF.svg")
-    assert resources.task_icon_path("SCF") is None
-    (directory / "SCF.svg").rename(directory / "scf.svg")
-    assert resources.task_icon_path("SCF") == directory / "scf.svg"
-    icon_path = directory / "bsf.svg"
-    icon_path.write_bytes((directory / "scf.svg").read_bytes())
-    for name in ("BSF", "BSFEK", "BSFKK"):
-        assert resources.task_icon_path(prefs.task_ui_name(name)) == icon_path
-        assert not task_icon(name).isNull()
-    assert resources.task_icon_path("BSFEK") is None
-
-
 @pytest.mark.parametrize(("answer", "open_settings"), (
     (QMessageBox.StandardButton.Yes, False),
     (QMessageBox.StandardButton.No, True),
@@ -190,6 +137,10 @@ def test_newly_supported_tasks_are_confirmed_once_on_open(
     initial.preferred_supported_snapshot = ("DOS",)
     assert initial.save()
 
+    monkeypatch.setattr(prefs, "supported_task_names", lambda: ("DOS", "SCF"))
+    loaded = ApplicationSettings(settings_path)
+    loaded.load()
+    assert loaded.newly_supported_tasks() == ()
     monkeypatch.setattr(prefs, "supported_task_names",
                         lambda: ("DOS", "SCF", "XAS"))
     gui = GuiApplication(
@@ -229,25 +180,12 @@ def test_newly_supported_tasks_are_confirmed_once_on_open(
     assert saved.newly_supported_tasks() == ()
     gui.show_workflow_window()
     assert len(messages) == 1
-    window.close()
-
-
-def test_new_supported_tasks_do_not_prompt_with_default_preferences(
-    tmp_path, monkeypatch,
-):
-    from ase2sprkkr_gui.main import GuiApplication
-
-    gui = GuiApplication(
-        settings_path=tmp_path / "prefs.json",
-        recent_files_path=tmp_path / "recent.json",
-    )
-    monkeypatch.setattr(gui, "_show_window", lambda *_: None)
-    monkeypatch.setattr(
-        QMessageBox, "exec",
-        lambda *_: pytest.fail("No customized preference list exists"),
-    )
+    gui.settings.preferred_tasks = None
+    gui.settings.preferred_supported_snapshot = None
+    monkeypatch.setattr(prefs, "supported_task_names", lambda: ("DOS", "SCF", "XAS", "ARPES"))
     gui.show_workflow_window()
-    gui.create_workflow_window().close()
+    assert len(messages) == 1
+    window.close()
 
 
 def test_legacy_bsf_variant_preferences_collapse_to_one_bsf_without_new_task_popup(
@@ -275,14 +213,28 @@ def test_task_icons_use_separate_unlabelled_columns_on_both_task_lists(
     tmp_path, monkeypatch,
 ):
     assets = tmp_path / "assets"
-    icon_directory = assets / "task-icons"
-    icon_directory.mkdir(parents=True)
-    (icon_directory / "dos.svg").write_text(
+    directory = assets / "task-icons"
+    directory.mkdir(parents=True)
+    (directory / "scf.svg").write_text(
         '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">'
-        '<circle cx="12" cy="12" r="8"/></svg>',
+        '<circle cx="12" cy="12" r="9"/></svg>',
         encoding="utf-8",
     )
     monkeypatch.setattr(resources, "_ASSETS", assets)
+    assert not task_icon("SCF").isNull()
+    assert task_icon("DOES_NOT_EXIST").isNull()
+    assert resources.task_icon_path("../../anything") is None
+    (directory / "scf.svg").rename(directory / "SCF.svg")
+    assert resources.task_icon_path("SCF") is None
+    (directory / "SCF.svg").rename(directory / "scf.svg")
+    assert resources.task_icon_path("SCF") == directory / "scf.svg"
+    icon_path = directory / "bsf.svg"
+    icon_path.write_bytes((directory / "scf.svg").read_bytes())
+    for name in ("BSF", "BSFEK", "BSFKK"):
+        assert resources.task_icon_path(prefs.task_ui_name(name)) == icon_path
+        assert not task_icon(name).isNull()
+    assert resources.task_icon_path("BSFEK") is None
+    (directory / "dos.svg").write_bytes((directory / "scf.svg").read_bytes())
 
     chooser = TaskChooserDialog()
     assert chooser.table.horizontalHeaderItem(0).text() == ""
@@ -309,40 +261,17 @@ def test_task_icons_use_separate_unlabelled_columns_on_both_task_lists(
     page = PreferredTasksPage(ApplicationSettings(tmp_path / "settings.json"))
     assert page.available.horizontalHeaderItem(0).text() == ""
     assert page.available.horizontalHeaderItem(1).text() == "Name"
-    available_names = [
-        page.available.item(row, 1).text()
-        for row in range(page.available.rowCount())
-    ]
-    assert "SCF" not in available_names
-    row = available_names.index("DOS")
-    assert page.available.item(row, 0).text() == ""
-    assert not page.available.item(row, 0).icon().isNull()
-    assert page.available.item(row, 1).icon().isNull()
-
     assert page.preferred.horizontalHeader().isHidden()
-    right_names = [
-        page.preferred.item(row, 1).text()
-        for row in range(page.preferred.rowCount())
-    ]
-    row = right_names.index("DOS")
-    assert page.preferred.item(row, 0).text() == ""
-    assert not page.preferred.item(row, 0).icon().isNull()
-    assert page.preferred.item(row, 1).icon().isNull()
+    for table in (page.available, page.preferred):
+        names = [table.item(row, 1).text() for row in range(table.rowCount())]
+        assert "SCF" not in names
+        row = names.index("DOS")
+        assert table.item(row, 0).text() == ""
+        assert not table.item(row, 0).icon().isNull()
+        assert table.item(row, 1).icon().isNull()
     page.preferred.setCurrentCell(row, 1)
     page.remove_button.click()
     assert "DOS" not in page.selection()
     page.close()
 
 
-def test_scf_alone_is_not_treated_as_a_new_preferred_task(tmp_path, monkeypatch):
-    path = tmp_path / "prefs.json"
-    settings = ApplicationSettings(path)
-    settings.preferred_tasks = ("DOS",)
-    settings.preferred_supported_snapshot = ("DOS",)
-    assert settings.save()
-    monkeypatch.setattr(
-        prefs, "supported_task_names", lambda: ("DOS", "SCF"),
-    )
-    loaded = ApplicationSettings(path)
-    loaded.load()
-    assert loaded.newly_supported_tasks() == ()

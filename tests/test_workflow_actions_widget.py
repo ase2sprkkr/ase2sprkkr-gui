@@ -22,78 +22,14 @@ from ase2sprkkr_gui.gui.workflow.model import (
 )
 
 
-def _single_action_plan(*, group="Group", title="Action", category="neutral"):
-    return WorkflowPlan(
-        "subtitle",
-        (
-            AvailableActionGroup(
-                WorkflowSection.OTHER,
-                group,
-                (
-                    AvailableAction(
-                        StartOver(),
-                        title,
-                        "Description",
-                        category,
-                        ActionIcon.RESET,
-                    ),
-                ),
-            ),
-        ),
-    )
+def _single_action_plan(action=None, *, section=WorkflowSection.OTHER,
+                        group="Group", title="Action", subtitle="subtitle"):
+    if action is None:
+        action = AvailableAction(StartOver(), title, "Description", "neutral", ActionIcon.RESET)
+    return WorkflowPlan(subtitle, (AvailableActionGroup(section, group, (action,)),))
 
 
-def test_renderer_preserves_plan_group_order_and_presentation():
-    widget = WorkflowActionsWidget()
-    first = AvailableAction(
-        StartOver(),
-        "First action",
-        "First description",
-        "neutral",
-        ActionIcon.RESET,
-    )
-    second = AvailableAction(
-        StartOver(),
-        "Second action",
-        "Second description",
-        "destructive",
-        ActionIcon.RESET,
-    )
-    plan = WorkflowPlan(
-        "subtitle",
-        (
-            AvailableActionGroup(WorkflowSection.VIEW, "First group", (first,)),
-            AvailableActionGroup(WorkflowSection.OTHER, "Second group", (second,)),
-        ),
-    )
-
-    widget.set_plan(plan)
-
-    assert widget.plan is plan
-    labels = widget.findChildren(QLabel, "workflowActionGroupLabel")
-    assert [label.text() for label in labels] == ["First group", "Second group"]
-    buttons = widget.findChildren(QPushButton)
-    assert [button.accessibleName() for button in buttons] == [
-        "First action",
-        "Second action",
-    ]
-    assert [button.accessibleDescription() for button in buttons] == [
-        "First description",
-        "Second description",
-    ]
-    emitted = []
-    widget.commandRequested.connect(emitted.append)
-    buttons[0].click()
-    buttons[1].click()
-    assert emitted == [first.command, second.command]
-    widget.set_plan(_single_action_plan(group="New", title="New action"))
-    QApplication.instance().processEvents()
-    assert [label.text() for label in widget.findChildren(QLabel, "workflowActionGroupLabel")
-            if not label.isHidden()] == ["New"]
-    widget.close()
-
-
-def test_action_shortcuts_follow_typed_commands():
+def test_renderer_preserves_group_order_presentation_and_shortcuts():
     from ase2sprkkr_gui.gui.workflow.model import (
         CreateStructure, CreateStructureKind, EditStructure, Load, LoadKind,
         SaveStructure,
@@ -104,24 +40,36 @@ def test_action_shortcuts_follow_typed_commands():
         (Load(LoadKind.STRUCTURE), "Load structure", "Ctrl+O"),
         (EditStructure(), "Edit structure", "Ctrl+E"),
         (SaveStructure(), "Save structure", "Ctrl+S"),
+        (StartOver(), "Start over", None),
     )
-    widget.set_plan(WorkflowPlan(
-        "subtitle",
-        (
-            AvailableActionGroup(
-                WorkflowSection.OTHER, "Actions", tuple(
-                    AvailableAction(command, title, "Description", "structure", ActionIcon.EDIT)
-                    for command, title, _shortcut in commands
-                )
-            ),
-        ),
+    actions = tuple(AvailableAction(command, title, title + " description",
+                                   "structure" if shortcut else "destructive",
+                                   ActionIcon.EDIT if shortcut else ActionIcon.RESET)
+                    for command, title, shortcut in commands)
+    plan = WorkflowPlan("subtitle", (
+        AvailableActionGroup(WorkflowSection.VIEW, "First group", actions[:4]),
+        AvailableActionGroup(WorkflowSection.OTHER, "Second group", actions[4:]),
     ))
+    widget.set_plan(plan)
+    assert widget.plan is plan
+    labels = widget.findChildren(QLabel, "workflowActionGroupLabel")
+    assert [label.text() for label in labels] == ["First group", "Second group"]
     buttons = widget.findChildren(QPushButton)
     assert len(buttons) == len(commands)
-    for button, (_command, title, shortcut) in zip(buttons, commands):
+    emitted = []
+    widget.commandRequested.connect(emitted.append)
+    for button, (command, title, shortcut) in zip(buttons, commands):
         assert button.accessibleName() == title
-        assert button.shortcut().toString() == shortcut
-        assert "Shortcut: " + shortcut in button.toolTip()
+        assert button.accessibleDescription() == title + " description"
+        if shortcut:
+            assert button.shortcut().toString() == shortcut
+            assert "Shortcut: " + shortcut in button.toolTip()
+        button.click()
+    assert emitted == [command for command, _, _ in commands]
+    widget.set_plan(_single_action_plan(group="New", title="New action"))
+    QApplication.instance().processEvents()
+    assert [label.text() for label in widget.findChildren(QLabel, "workflowActionGroupLabel")
+            if not label.isHidden()] == ["New"]
     widget.close()
 
 
@@ -131,27 +79,13 @@ def test_renderer_continue_routes_recent_menu_commands():
     structure = ContinueRecent("structure", "/tmp/Fe.cif")
     widget = WorkflowActionsWidget()
     def plan(result_group):
-        return WorkflowPlan(
-            "subtitle",
-            (
-                AvailableActionGroup(
-                    WorkflowSection.LOAD, "Load",
-                    (
-                        AvailableAction(
-                            primary, "Continue: SCF.out", "", "load",
-                            ActionIcon.CONTINUE, tooltip="/tmp/SCF.out",
-                            menu=(
-                                ActionMenuGroup(
-                                    "Structures",
-                                    (ActionMenuItem(structure, "Fe.cif", "/tmp/Fe.cif"),),
-                                    empty_text="(No recent files)",
-                                ),
-                                result_group,
-                            ),
-                        ),
-                    ),
-                ),
-            ),
+        return _single_action_plan(
+            AvailableAction(
+                primary, "Continue: SCF.out", "", "load", ActionIcon.CONTINUE,
+                tooltip="/tmp/SCF.out",
+                menu=(ActionMenuGroup("Structures", (ActionMenuItem(structure, "Fe.cif", "/tmp/Fe.cif"),),
+                                      empty_text="(No recent files)"), result_group),
+            ), section=WorkflowSection.LOAD, group="Load",
         )
     widget.set_plan(plan(ActionMenuGroup("Results", (), empty_text="Nothing here")))
     emitted = []
@@ -190,43 +124,27 @@ def test_renderer_continue_routes_recent_menu_commands():
     assert actions[1].isSeparator()
     actions[-1].trigger()
     assert emitted[-1] == LoadAllRecentResults()
-    widget.close()
 
-
-def test_single_recent_input_group_opens_flat_menu():
     command = RepeatRecentInput("/tmp/first.inp")
-    widget = WorkflowActionsWidget()
-    widget.set_plan(WorkflowPlan(
-        "", (
-            AvailableActionGroup(
-                WorkflowSection.CUSTOM, "Custom",
-                (AvailableAction(
-                    command, "Repeat calculation", "From first.inp",
-                    "calculation", ActionIcon.CONTINUE,
-                    menu=(ActionMenuGroup(
-                        "Inputs", (
-                            ActionMenuItem(command, "first.inp", "/tmp/first.inp"),
-                        ),
-                    ),),
-                ),),
-            ),
-        ),
+    widget.set_plan(_single_action_plan(
+        AvailableAction(command, "Repeat calculation", "From first.inp", "calculation",
+                        ActionIcon.CONTINUE,
+                        menu=(ActionMenuGroup("Inputs", (ActionMenuItem(command, "first.inp", "/tmp/first.inp"),)),)),
+        section=WorkflowSection.CUSTOM, group="Custom", subtitle="",
     ))
-    card = widget.findChild(QPushButton)
-    assert card is not None
-    widget.resize(350, 200)
-    widget.show()
-    QApplication.instance().processEvents()
-    button = card.findChild(QToolButton, "repeatCalculationMenuButton")
+    app.processEvents()
+    button = widget.findChild(QToolButton, "repeatCalculationMenuButton")
     assert button is not None
     assert button.popupMode() == QToolButton.ToolButtonPopupMode.InstantPopup
     assert [a.text() for a in button.menu().actions()] == ["first.inp"]
-    emitted = []
-    widget.commandRequested.connect(emitted.append)
+    emitted.clear()
     button.menu().actions()[0].trigger()
+    card = next(card for card in widget.findChildren(QPushButton)
+                if card.findChild(QToolButton, "repeatCalculationMenuButton") is button)
     card.click()
     assert emitted == [command, command]
     widget.close()
+
 
 
 def test_group_labels_follow_application_palette():

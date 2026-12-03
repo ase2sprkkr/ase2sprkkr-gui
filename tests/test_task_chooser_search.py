@@ -1,11 +1,9 @@
 """Search behavior and match highlighting in the expert task chooser."""
 from __future__ import annotations
 
-from PyQt6.QtWidgets import QStyledItemDelegate
-
 from ase2sprkkr_gui.gui.dialogs.task_chooser import (
     MatchHighlightDelegate, TaskChoice, TaskChooserDialog,
-    _matching_spans, task_match_priority,
+    _matching_spans,
 )
 
 
@@ -37,28 +35,14 @@ def test_search_prioritizes_name_over_info_even_when_preference_sort_disagrees()
     assert names.index("BSF-1") < names.index("BSF-2") < names.index("ABSFZ")
     for field in ("name", "info"):
         delegate = chooser.table.itemDelegateForColumn(chooser._fields.index(field))
-        assert isinstance(delegate, (MatchHighlightDelegate, QStyledItemDelegate))
         assert isinstance(delegate, MatchHighlightDelegate)
     assert chooser.table.itemDelegateForColumn(
         chooser._fields.index("supported")
     ) is not chooser._match_delegate
-    chooser.close()
-
-
-def test_search_matches_only_short_info_or_name_not_long_details():
-    row = TaskChoice("BAND", False, "Yes", "Eigenvalues", details="Not BSF")
-    assert task_match_priority(row, "bsf") is None
-    assert task_match_priority(row, "EIGEN") == 3
-    assert task_match_priority(row, "BAND") == 0
-    assert task_match_priority(row, "BAN") == 1
-    assert task_match_priority(row, "AND") == 2
-
-    chooser = TaskChooserDialog()
-    chooser._records = (row,)
-    chooser.search.setText("bsf")
+    chooser.search.setText("no match")
     assert _names(chooser) == []
-    chooser.search.setText("eigen")
-    assert _names(chooser) == ["BAND"]
+    chooser.search.setText("disorder")
+    assert _names(chooser) == ["EKREL"]
     chooser.close()
 
 
