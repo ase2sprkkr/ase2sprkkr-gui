@@ -3,29 +3,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from ase import Atoms
 from ase2sprkkr import SPRKKRAtoms
 
+from gui_test_support import equivalent_iron_sites as _atoms
+
 from ase2sprkkr_gui.ase.element_assignment import ElementAssignmentDraft
-
-
-def _atoms(
-    positions=((0.0, 0.0, 0.0), (0.5, 0.5, 0.5)),
-    kinds=(0, 0),
-    labels=("a.1", "a.2"),
-) -> Atoms:
-    atoms = Atoms(
-        "Fe" * len(positions),
-        scaled_positions=positions,
-        cell=np.eye(3),
-        pbc=True,
-    )
-    atoms.set_array("spacegroup_kinds", np.asarray(kinds, dtype=int))
-    atoms.set_array("labels", np.asarray(labels, dtype=object))
-    atoms.info["occupancy"] = {
-        str(kind): {"Fe": 1.0} for kind in set(kinds)
-    }
-    return atoms
 
 
 def test_split_preserves_each_positions_origin_and_output_order():
@@ -35,6 +17,18 @@ def test_split_preserves_each_positions_origin_and_output_order():
         labels=("a.1", "a.2", "a.3"),
     )
     state = ElementAssignmentDraft(atoms)
+    assert state.is_unchanged()
+    first = state.sites[0]
+    for setter, changed, initial in (
+        (lambda value: state.set_cell_component(0, 0, value), 2., 1.),
+        (lambda value: state.set_position_component(first, 0, 0, value), .25, 0.),
+        (lambda value: state.set_occupancy_value(first, first.occupancies[0], value), .8, 1.),
+    ):
+        setter(changed)
+        assert not state.is_unchanged()
+        setter(initial)
+        assert state.is_unchanged()
+
     unchanged = state.apply()
     assert unchanged is not atoms
     np.testing.assert_array_equal(unchanged.get_array("spacegroup_kinds"), [0, 0, 0])
@@ -42,6 +36,7 @@ def test_split_preserves_each_positions_origin_and_output_order():
     assert unchanged.info["occupancy"] == {"0": {"Fe": 1.0}}
 
     split = state.split_site(state.sites[0])
+    assert not state.is_unchanged()
     assert [site.label for site in split] == ["a.1", "a.2", "a.3"]
     assert [len(site.positions) for site in split] == [1, 1, 1]
     result = state.apply()
@@ -51,6 +46,10 @@ def test_split_preserves_each_positions_origin_and_output_order():
         result.get_scaled_positions(), atoms.get_scaled_positions()
     )
     np.testing.assert_array_equal(result.get_array("spacegroup_kinds"), [0, 1, 2])
+    state.set_cell_component(0, 0, 2.0)
+    np.testing.assert_array_equal(atoms.get_scaled_positions(), [[0, 0, 0], [.25, .25, .25], [.5, .5, .5]])
+    assert atoms.info["occupancy"] == {"0": {"Fe": 1.0}}
+    np.testing.assert_array_equal(atoms.cell, np.eye(3))
 
 
 def test_split_generates_unique_labels_when_candidates_collide():
@@ -137,30 +136,3 @@ def test_apply_preserves_sprkkr_site_type_data_and_equivalence(split):
     assert isinstance(result, SPRKKRAtoms)
     assert (result.sites[0].site_type is not result.sites[1].site_type) is split
     assert all(site.site_type.reference_system.to_tuple() == (9.0, 2.0) for site in result.sites)
-
-
-def test_unchanged_snapshot_accounts_for_cell_sites_occupations_and_positions():
-    atoms = _atoms()
-    original_positions = atoms.positions.copy()
-    original_occupancy = atoms.info["occupancy"].copy()
-    draft = ElementAssignmentDraft(atoms)
-    assert draft.is_unchanged()
-    draft.set_cell_component(0, 0, 2.0)
-    assert not draft.is_unchanged()
-    draft.set_cell_component(0, 0, 1.0)
-    assert draft.is_unchanged()
-    first = draft.sites[0]
-    draft.set_position_component(first, 0, 0, 0.25)
-    assert not draft.is_unchanged()
-    draft.set_position_component(first, 0, 0, 0.0)
-    assert draft.is_unchanged()
-    draft.set_occupancy_value(first, first.occupancies[0], 0.8)
-    assert not draft.is_unchanged()
-    draft.set_occupancy_value(first, first.occupancies[0], 1.0)
-    assert draft.is_unchanged()
-    draft.split_site(first)
-    assert not draft.is_unchanged()
-    draft.set_cell_component(0, 0, 2.0)
-    np.testing.assert_array_equal(atoms.positions, original_positions)
-    assert atoms.info["occupancy"] == original_occupancy
-    np.testing.assert_array_equal(atoms.cell, np.eye(3))

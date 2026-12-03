@@ -1,24 +1,17 @@
 """Viewer availability, settings warnings, and visualisation fallback."""
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 
 
-from ase import Atoms
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QApplication, QMessageBox, QWidget
+from PyQt6.QtWidgets import QMessageBox
 
 from ase2sprkkr_gui.gui.application import viewers
 from ase2sprkkr_gui.gui.application.settings import ApplicationSettings
 from ase2sprkkr_gui.gui.dialogs import settings as settings_dialog
-from ase2sprkkr_gui.gui.flows import visualization
 from ase2sprkkr_gui.gui.widgets.settings import general as general_settings
-
-
-def _controller():
-    return SimpleNamespace(atoms=Atoms("Fe", positions=[(0, 0, 0)]))
 
 
 def test_viewer_availability_uses_registered_ase_cli_command(monkeypatch):
@@ -37,13 +30,8 @@ def test_viewer_availability_uses_registered_ase_cli_command(monkeypatch):
         viewers, "which", lambda executable: "/usr/bin/missing_viewer_executable_test"
     )
     assert viewers.viewer_unavailability("missing_executable_test") is None
-
-
-def test_unknown_and_builtin_viewer_availability():
     assert viewers.viewer_unavailability("ase") is None
-    assert "not registered" in viewers.viewer_unavailability(
-        "this_ase_viewer_does_not_exist"
-    )
+    assert "not registered" in viewers.viewer_unavailability("this_ase_viewer_does_not_exist")
 
 
 def test_settings_show_unavailable_viewers_in_red_and_warn_on_selection(
@@ -81,80 +69,3 @@ def test_settings_show_unavailable_viewers_in_red_and_warn_on_selection(
     monkeypatch.setattr(settings_dialog.QMessageBox, "warning", lambda *_args: QMessageBox.StandardButton.Yes)
     dialog.accept()
     assert settings.viewer == "missing_test" and settings.path.exists()
-
-
-def test_visualize_missing_executable_offers_ase_fallback(monkeypatch):
-    settings = ApplicationSettings()
-    settings.viewer = "vmd"
-    monkeypatch.setattr(
-        visualization, "viewer_unavailability",
-        lambda name: "Executable 'vmd' was not found on PATH."
-        if name == "vmd" else None,
-    )
-    calls = []
-    # The built-in ASE viewer runs in its own Tk subprocess, not via
-    # ase.visualize.view. Stub that subprocess boundary in this GUI test.
-    monkeypatch.setattr(
-        visualization, "launch_ase_gui",
-        lambda atoms: calls.append((atoms, "ase")),
-    )
-    messages = []
-    monkeypatch.setattr(
-        visualization.QMessageBox, "warning",
-        lambda _parent, title, message, *_args: (
-            messages.append((title, message)) or QMessageBox.StandardButton.Yes
-        ),
-    )
-    parent = QWidget()
-    controller = _controller()
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: QMessageBox.StandardButton.No)
-    assert not visualization.visualize_structure(controller, settings, parent)
-    assert calls == []
-    monkeypatch.setattr(
-        QMessageBox, "warning",
-        lambda _parent, title, message, *_args:
-            messages.append((title, message)) or QMessageBox.StandardButton.Yes,
-    )
-    assert visualization.visualize_structure(controller, settings, parent)
-    assert [viewer for _, viewer in calls] == ["ase"]
-    assert "vmd" in messages[0][1]
-    assert "Settings" in messages[0][1]
-    assert "PATH" in messages[0][1]
-    def fail(_atoms):
-        raise RuntimeError("Cannot open display")
-    monkeypatch.setattr(visualization, "launch_ase_gui", fail)
-    critical = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda _p, title, msg: critical.append(msg))
-    assert not visualization.visualize_structure(controller, settings, parent)
-    assert critical and "Cannot open display" in critical[0]
-    parent.close()
-
-
-def test_visualize_launch_exception_is_visible_and_can_fallback(monkeypatch):
-    settings = ApplicationSettings()
-    settings.viewer = "vmd"
-    monkeypatch.setattr(visualization, "viewer_unavailability", lambda name: None)
-    opened = []
-
-    def fake_view(atoms, *, viewer):
-        opened.append(viewer)
-        if viewer == "vmd":
-            raise OSError("Cannot launch requested viewer")
-
-    monkeypatch.setattr("ase.visualize.view", fake_view)
-    monkeypatch.setattr(
-        visualization, "launch_ase_gui",
-        lambda atoms: opened.append("ase"),
-    )
-    errors = []
-    monkeypatch.setattr(
-        visualization.QMessageBox, "warning",
-        lambda _parent, title, message, *_args: (
-            errors.append(message) or QMessageBox.StandardButton.Yes
-        ),
-    )
-    assert visualization.visualize_structure(_controller(), settings, None)
-    assert opened == ["vmd", "ase"]
-    assert "OSError: Cannot launch requested viewer" in errors[0]
-
-

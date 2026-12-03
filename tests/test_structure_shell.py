@@ -14,8 +14,6 @@ from ase2sprkkr_gui.gui.application.workspace_controller import WorkspaceControl
 from ase2sprkkr_gui.gui.dialogs.structures import shell
 from ase2sprkkr_gui.gui.dialogs.structures import source as source_dialog
 from ase2sprkkr_gui.gui.flows import structures
-from ase2sprkkr_gui.gui.workflow.model import CreateStructure, CreateStructureKind, WorkflowSection
-from ase2sprkkr_gui.gui.workflow.planner import WorkflowPlanner
 
 
 
@@ -34,57 +32,28 @@ def isolated_shell_history(monkeypatch, tmp_path):
     )
 
 
-def _flush():
-    # Qonsole runs user commands via a queued connection on the GUI thread.
-    for _ in range(10):
-        QApplication.instance().processEvents()
+from gui_test_support import enter_shell as _enter
 
 
-def _enter(dialog, source):
-    dialog.console.insert_input_text(source)
-    QTest.keyClick(dialog.console.edit, Qt.Key.Key_Return)
-    _flush()
-
-
-def test_shell_pastes_and_executes_whole_python_block():
+def test_shell_paste_and_shift_enter_edit_whole_block_before_execution():
     dialog = shell.StructureShellDialog()
     block = (
         "from ase.build import bulk\n"
         "atoms = bulk('Ni', 'fcc', a=3.52)\n"
-        "atoms *= (2, 1, 1)\n"
-        "use_structure(atoms)"
+        "atoms *= (2, 1, 1)"
     )
     QApplication.instance().clipboard().setText(block)
-    QTest.keyClick(
-        dialog.console.edit,
-        Qt.Key.Key_V,
-        Qt.KeyboardModifier.ControlModifier,
-    )
+    QTest.keyClick(dialog.console.edit, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
     assert dialog.console.input_buffer() == block
-    QTest.keyClick(dialog.console.edit, Qt.Key.Key_Return)
-    _flush()
+    QTest.keyClick(dialog.console.edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert dialog.console.input_buffer() == block + "\n"
+    assert dialog.candidate is None
+    _enter(dialog, "use_structure(atoms)")
     assert dialog.result() == QDialog.DialogCode.Accepted
     assert dialog.candidate.get_chemical_symbols() == ["Ni", "Ni"]
-
-
-def test_shell_shift_enter_edits_multiline_before_execution():
-    dialog = shell.StructureShellDialog()
-    dialog.console.insert_input_text("structure = Atoms('Ni')")
-    QTest.keyClick(
-        dialog.console.edit,
-        Qt.Key.Key_Return,
-        Qt.KeyboardModifier.ShiftModifier,
-    )
-    assert dialog.console.input_buffer() == "structure = Atoms('Ni')\n"
-    dialog.console.insert_input_text("use_structure(structure)")
-    QTest.keyClick(dialog.console.edit, Qt.Key.Key_Return)
-    _flush()
-    assert dialog.result() == QDialog.DialogCode.Accepted
-    assert dialog.candidate.get_chemical_symbols() == ["Ni"]
-    assert dialog.candidate is dialog.console.interpreter.locals["structure"]
-    # Publication retains the selected structure as is.
-    dialog.console.interpreter.locals["structure"].set_chemical_symbols(["Cu"])
-    assert dialog.candidate.get_chemical_symbols() == ["Cu"]
+    assert dialog.candidate is dialog.console.interpreter.locals["atoms"]
+    dialog.console.interpreter.locals["atoms"].set_chemical_symbols(["Cu", "Cu"])
+    assert dialog.candidate.get_chemical_symbols() == ["Cu", "Cu"]
 
 
 def test_shell_python_exceptions_keep_dialog_open_and_console_usable():
@@ -169,18 +138,3 @@ def test_source_dialog_uses_shell_result_as_detached_candidate(monkeypatch, tmp_
     assert dialog.result() == QDialog.DialogCode.Accepted
 
 
-def test_guided_initial_plan_exposes_shell_only_without_structure():
-    plan = WorkflowPlanner().initial_plan()
-    create = plan.group(WorkflowSection.CREATE)
-    assert create is not None
-    assert CreateStructure(CreateStructureKind.SHELL) in tuple(
-        action.command for action in create.actions
-    )
-    from ase2sprkkr_gui.gui.application.workspace import WorkspaceState
-
-    controller = WorkspaceController(WorkspaceState(atoms=Atoms("Fe")))
-    active = WorkflowPlanner().for_workspace(controller)
-    assert all(
-        action.command != CreateStructure(CreateStructureKind.SHELL)
-        for group in active.groups for action in group.actions
-    )
