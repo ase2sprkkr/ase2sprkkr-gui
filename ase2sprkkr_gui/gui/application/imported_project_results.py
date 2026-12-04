@@ -9,7 +9,7 @@ from pathlib import Path
 
 from kkrunner.files import FileManifest
 
-from kkrunner.support.durability import durable_write_json
+from kkrunner.support.durability import durable_unlink, durable_write_json
 from kkrunner.support.file_locks import FileLock
 
 
@@ -38,6 +38,18 @@ def assignments(projects) -> dict[str, tuple[str | None, FileManifest]]:
         raise ValueError("Unsupported imported-result associations; archive the old file and explicitly import the results again.")
     return {key: (value['project_id'], FileManifest.from_dict(value['files']))
             for key, value in values.items()}
+
+
+def discard_unreadable_assignments(projects) -> bool:
+    """Explicitly remove an incompatible association file, never a valid one."""
+    path = assignment_path(projects)
+    with FileLock(path.with_suffix(".lock")):
+        try:
+            assignments(projects)
+        except (ValueError, KeyError, TypeError):
+            durable_unlink(path)
+            return True
+    return False
 
 
 @contextmanager
