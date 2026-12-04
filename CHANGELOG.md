@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+- Start with a warning instead of crashing on incompatible imported-result
+  associations; offer confirmed deletion of the obsolete association file.
+
 - The execution profile editor now selects `backend: kkrunner` for supervised
   execution; the `process` backend name is no longer supported.
 - Renamed the supervision control to **KKRunner supervisor**, separating
   backend reattachment capabilities from saving persistent project records.
-- Requires ASE2SPRKKR 4.0.0 beta7 and KKRunner 0.2.0 beta5.
+- Requires ASE2SPRKKR 4.0.0 beta8 and KKRunner 0.4.0 beta2.
 - Custom input files can be calculated without loading their structure into the
   workspace. The initial host/cluster potentials are parsed once and their
   content identities are verified against the staged files before launch.
